@@ -1405,6 +1405,13 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
 /// Pages changed under the locks at once.
 const GROUP: usize = 64;
 
+/// Whether [`change`] leaves pages that already show what is asked
+/// (`VICTORY_MAP_SKIP_SAME=1`).
+fn skip_same() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAP_SKIP_SAME").is_some_and(|v| v == "1"))
+}
+
 /// How many threads map a group of pages side by side (`VICTORY_MAP_THREADS`;
 /// 8 unless set; 1: the caller alone, a page after the other; `auto`: 1 while
 /// mapping takes little of the time, [`WIDE`] while the title streams as fast
@@ -1542,6 +1549,23 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    // A page already shown where it is asked for stays (`VICTORY_MAP_SKIP_SAME=1`):
+    // unmapping and mapping it again changes nothing it shows, and under Wine
+    // each is a trip to its server under its one memory lock (the title maps
+    // one constant page many times a frame, CopyPageMappings kind 1).
+    if skip_same() {
+        ops.retain(|op| {
+            !op.slice.as_ref().is_some_and(|s| {
+                physical
+                    .views
+                    .get(&op.at)
+                    .is_some_and(|(size, v)| *size == PAGE && Arc::ptr_eq(&v.section, &s.section) && v.index == s.index)
+            })
+        });
+        if ops.is_empty() {
+            return true;
+        }
+    }
     for op in &mut ops {
         let there = physical
             .views
