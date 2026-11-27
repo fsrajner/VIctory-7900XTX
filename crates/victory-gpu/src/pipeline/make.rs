@@ -614,7 +614,7 @@ fn wait_compute(p: &Pending, frame: u64, budget: Duration) {
     };
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
     let started = Instant::now();
-    let (lock, done) = &DONE;
+    let (lock, done) = &p.done;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() && !p.lost.load(Ordering::Relaxed) {
         let rest = until.saturating_duration_since(Instant::now());
@@ -996,9 +996,7 @@ fn watch_worker_group(mut workers: Vec<(usize, bool, std::thread::JoinHandle<()>
                     shaders = ?p.shaders,
                     "a host pipeline's making ended its worker (under Wine: the host ran out of stack?): the title goes without this pipeline"
                 );
-                let (lock, done) = &DONE;
-                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                done.notify_all();
+                p.notify_waiters();
             } else {
                 tracing::warn!(worker = i, "a pipeline worker ended with no pipeline in the making");
             }
