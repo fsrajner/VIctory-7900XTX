@@ -144,6 +144,9 @@ For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
 the retail 1.0.2.1 Series X 4K SDR profile. `balanced` selects 2258×1270
 and `performance` selects 1920×1080. All three output 3840×2160. With
 `victory run` directly, set `VICTORY_FSR_4K` to the preset name.
+The preset takes precedence over `VICTORY_OUTPUT`, `VICTORY_RENDER_SCALE`,
+`VICTORY_FFX_SCALE` and `VICTORY_UPSCALER`. At startup, the log names each
+of these settings that the preset overrides.
 AMD's SDK offers FSR 4.1.2 for some cards only. Where it does not, the
 newest FSR 3.1 it offers is used in its place and the log says so; its
 picture differs from FSR 4's. Where it offers neither, the run stops
