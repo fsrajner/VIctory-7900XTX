@@ -1422,8 +1422,11 @@ mod host {
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
+            // Every pad, not only the first: the title's start screen may
+            // listen to another (two XInput pads under Steam Input).
             #[cfg(feature = "diagnostics")]
-            if slot == 0 {
+            {
+                let _ = slot;
                 for vk in scripted() {
                     if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
                         pad.buttons |= button;
@@ -1623,10 +1626,62 @@ mod host {
         });
         let (start, keys) = &*SCRIPT;
         let now = start.elapsed();
-        keys.iter()
+        let mut down: Vec<u8> = keys
+            .iter()
             .filter(|&&(from, to, _)| (from..to).contains(&now))
             .map(|&(_, _, vk)| vk)
-            .collect()
+            .collect();
+        if file_press() && !down.contains(&0x0D) {
+            down.push(0x0D);
+        }
+        down
+    }
+
+    /// Debugging aid: `VICTORY_ENTER_ON_FILE=<file>` holds Enter (A on
+    /// every pad) for 0.2 s each time the file's modification time is new:
+    /// its appearing is one press, each `touch` one more (a benchmark script
+    /// presses while the title waits on its start screen). After a press
+    /// the key is let go for at least as long, so each is an edge.
+    #[cfg(feature = "diagnostics")]
+    fn file_press() -> bool {
+        struct Press {
+            stamp: Option<std::time::SystemTime>,
+            started: Option<Instant>,
+            next_look: Option<Instant>,
+            presses: u32,
+        }
+        static SIGNAL: LazyLock<Option<std::path::PathBuf>> =
+            LazyLock::new(|| std::env::var_os("VICTORY_ENTER_ON_FILE").map(Into::into));
+        static STATE: std::sync::Mutex<Press> =
+            std::sync::Mutex::new(Press { stamp: None, started: None, next_look: None, presses: 0 });
+        const HELD: Duration = Duration::from_millis(200);
+        let Some(path) = SIGNAL.as_ref() else {
+            return false;
+        };
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(started) = st.started {
+            if now.duration_since(started) < HELD {
+                return true;
+            }
+            st.started = None;
+            st.next_look = Some(now + HELD);
+        }
+        if st.next_look.is_some_and(|next| now < next) {
+            return false;
+        }
+        st.next_look = Some(now + Duration::from_millis(100));
+        let Some(stamp) = std::fs::metadata(path).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok()) else {
+            return false;
+        };
+        if st.stamp == Some(stamp) {
+            return false;
+        }
+        st.stamp = Some(stamp);
+        st.presses += 1;
+        st.started = Some(now);
+        tracing::info!(path = %path.display(), press = st.presses, "pressing Enter/A for automated startup");
+        true
     }
 
     /// The foreground window if it belongs to our process.

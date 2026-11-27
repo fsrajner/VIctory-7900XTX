@@ -7,6 +7,9 @@ use crate::{Console, Unimplemented};
 #[cfg(windows)]
 #[path = "fsr_4k.rs"]
 mod fsr_4k;
+#[cfg(windows)]
+#[path = "title_watchdog.rs"]
+mod title_watchdog;
 
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
@@ -60,6 +63,7 @@ pub fn run(
     let fsr = fsr_4k::FsrPreset::requested()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
+    title_watchdog::apply(&mut prepared)?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
