@@ -237,7 +237,7 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     let (host, version) = load(dir)?;
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
-    if !is_fsr_4_1_2(&version) {
+    if fsr_4_1_patch(&version).is_none() {
         tracing::warn!(
             version,
             "FidelityFX: the SDK offers this adapter no FSR 4.1.2; FSR 3.1 is used in its place (its picture differs from 4's)"
@@ -352,6 +352,17 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
     choose(offered)
 }
 
+/// The patch number of an FSR 4.1 provider's name (`4.1.1` → 1). Under
+/// Proton the driver's provider (`amdxcffx64`, through the `amdxc64` shim
+/// with `FSR4_UPGRADE=1`) offers 4.1.1, not the SDK's 4.1.2: FSR 4 all the
+/// same, taken before any 3.1. Only the releases before 4.1.2 (an unknown
+/// later name is not guessed at).
+fn fsr_4_1_patch(name: &str) -> Option<u32> {
+    let patch = name.strip_prefix("4.1.")?;
+    let digits = patch.len() - patch.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    patch[..digits].parse().ok().filter(|&p| p <= 2)
+}
+
 /// The patch number of an FSR 3.1 provider's name (`3.1.5` → 5); `None` for
 /// any other version (`3.10.0`, `2.3.4`, `4.1.2`).
 fn fsr_3_1_patch(name: &str) -> Option<u32> {
@@ -365,6 +376,15 @@ fn fsr_3_1_patch(name: &str) -> Option<u32> {
 /// D3D12 card; AMD offers 4 on few). With neither, what was offered is said.
 fn choose(offered: Vec<(u64, String)>) -> Result<(u64, String), String> {
     if let Some(at) = offered.iter().position(|(_, name)| is_fsr_4_1_2(name)) {
+        return Ok(offered.into_iter().nth(at).unwrap());
+    }
+    // Another FSR 4.1 (the driver's under Proton), the newest.
+    if let Some((_, at)) = offered
+        .iter()
+        .enumerate()
+        .filter_map(|(at, (_, name))| fsr_4_1_patch(name).map(|patch| (patch, at)))
+        .max_by_key(|&(patch, _)| patch)
+    {
         return Ok(offered.into_iter().nth(at).unwrap());
     }
     let newest = offered
@@ -865,6 +885,18 @@ mod tests {
 
     fn offered(names: &[&str]) -> Vec<(u64, String)> {
         names.iter().zip(1..).map(|(name, id)| (id, name.to_string())).collect()
+    }
+
+    /// Without 4.1.2, an earlier FSR 4.1 (the driver's under Proton) comes
+    /// before any 3.1.
+    #[test]
+    fn another_fsr_4_1_comes_before_any_3_1() {
+        assert_eq!(choose(offered(&["4.1.1", "3.1.6", "2.3.4"])), Ok((1, "4.1.1".into())));
+        assert_eq!(choose(offered(&["3.1.6", "4.1.0", "4.1.1"])), Ok((3, "4.1.1".into())));
+        assert_eq!(choose(offered(&["4.1.1", "4.1.2"])), Ok((2, "4.1.2".into())));
+        assert_eq!(choose(offered(&["4.10.0", "3.1.6"])), Ok((2, "3.1.6".into())));
+        assert_eq!(fsr_4_1_patch("4.1.1"), Some(1));
+        assert_eq!(fsr_4_1_patch("4.1.20"), None);
     }
 
     /// FSR 4.1.2 where the SDK offers it; otherwise the newest 3.1, which
