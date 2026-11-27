@@ -84,6 +84,9 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
     while let Some(mut offset) = pending.pop() {
         while !found.contains_key(&offset) {
             let inst = instruction(code, offset)?;
+            if let Some(reason) = invalid_operands(&inst) {
+                return Err(isa(offset, reason));
+            }
             let next = offset + 4 * inst.words.len();
             let flow = control(&inst, code.len(), |at| {
                 found.range(..at).next_back().map(|(_, i)| i)
@@ -108,6 +111,25 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
         return Err(isa(w[1].offset, "a branch lands inside an instruction"));
     }
     Ok(list)
+}
+
+/// Operands no console compiler writes and later stages cannot take: a
+/// VALU scalar destination in an 8-bit field (`v_cmp*` in VOP3,
+/// `v_readlane_b32`, `v_readfirstlane_b32`) past the scalar registers. Codes
+/// from 128 up are constants, not registers ([`Operand::Scalar`]: the decoder
+/// gives no code above 127; the IR names parked scalars by those codes), and
+/// such a destination indexed past the IR's tables of machine codes (found by
+/// random-input testing: `v_cmp_nle_f64` with destination code 132).
+fn invalid_operands(inst: &Instruction) -> Option<&'static str> {
+    if !matches!(inst.encoding, Encoding::Vop1 | Encoding::Vop3) {
+        return None;
+    }
+    match inst.fields(false) {
+        Fields::Valu(Valu { dst: Some(Operand::Scalar { code, .. }), .. }) if code > 127 => {
+            Some("a scalar destination past the scalar registers")
+        }
+        _ => None,
+    }
 }
 
 /// Where execution goes after an instruction.
@@ -353,6 +375,27 @@ mod tests {
 
     fn bytes(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// A VALU scalar destination past the scalar registers is refused at
+    /// decode time; the same instruction writing a register decodes.
+    #[test]
+    fn a_scalar_destination_past_the_registers_is_refused() {
+        // v_cmp_nle_f64 <dst>, v[13:14], v[0:1] (VOP3, destination in bits 7:0)
+        let cmp = |dst: u32| [0xD42C_8C00 | dst, 0x080E_010D, S_ENDPGM];
+        assert_eq!(
+            decode(&bytes(&cmp(132))),
+            Err(isa(0, "a scalar destination past the scalar registers"))
+        );
+        assert!(decode(&bytes(&cmp(106))).is_ok(), "vcc");
+        assert!(decode(&bytes(&cmp(125))).is_ok(), "null");
+        // v_readfirstlane_b32 <dst>, v0 (VOP1)
+        let first = |dst: u32| [0x7E00_0000 | dst << 17 | 2 << 9 | 256, S_ENDPGM];
+        assert!(decode(&bytes(&first(200))).is_err());
+        assert!(decode(&bytes(&first(5))).is_ok());
+        // Behind a branch too: the whole program is refused.
+        let behind = [sopp(4, 1), S_ENDPGM, 0xD42C_8C84, 0x080E_010D, S_ENDPGM];
+        assert!(decode(&bytes(&behind)).is_err());
     }
 
     fn summary(code: &[u32]) -> Vec<(usize, usize, &'static str)> {
