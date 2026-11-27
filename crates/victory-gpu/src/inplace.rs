@@ -499,6 +499,24 @@ pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
     runs
 }
 
+/// The views of `[at, at + len)` one by one, in order, as the part of each
+/// in the range: (address, bytes). Unlike [`shown_runs`], views that touch
+/// stay apart (a protection change cannot cross from one to the next).
+pub(crate) fn views_in(at: usize, len: usize) -> Vec<(usize, usize)> {
+    let end = at.saturating_add(len);
+    let v = views();
+    let first = v.views.range(..=at).next_back();
+    let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
+    first
+        .into_iter()
+        .chain(rest)
+        .filter_map(|(&base, view)| {
+            let (from, to) = (base.max(at), base.saturating_add(view.0).min(end));
+            (from < to).then_some((from, to - from))
+        })
+        .collect()
+}
+
 /// How the views cover `[at, at + len)`.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Cover {

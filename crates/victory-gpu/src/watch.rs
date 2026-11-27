@@ -2754,12 +2754,18 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // `VICTORY_GUARD_ASK=1` asks every time, as before.
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    // Nor one where the runtime mapped a view, or that port #6 knows for one
+    // (a block a fault opened is neither read-only nor absent: it was asked
+    // about at every refresh, ~30 µs each under Wine).
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
-        && (PROTECTED.any(first, first + 1) || {
-            // (Renderer port #6: shared, a look only.)
-            let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
-            if port_guard() { of(&guards_timed_shared()) } else { of(&guards_timed()) }
-        });
+        && (PROTECTED.any(first, first + 1)
+            || VIEWS.any(first, first + 1)
+            || {
+                // (Renderer port #6: shared, a look only.)
+                let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
+                if port_guard() { of(&guards_timed_shared()) } else { of(&guards_timed()) }
+            }
+            || crate::inplace::cover(start, 1) != crate::inplace::Cover::None);
     if !known && !is_view(start, end) {
         return None;
     }
@@ -3149,10 +3155,46 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
-    if set(from, to) {
-        note(g, from, to);
+    // One change cannot cross from one view to the next, and the title's
+    // views are mostly of one 64 KiB page: a run over several of them was
+    // one call bound to fail, then one per block. The runtime knows its
+    // views: one call per view, and block by block only where none is.
+    let views = crate::inplace::views_in(from * BLOCK, (to - from) * BLOCK);
+    if views.len() <= 1 {
+        if set(from, to) {
+            note(g, from, to);
+            return;
+        }
+        protect_blocks(g, from, to, &set, &note);
         return;
     }
+    let mut done = from;
+    for (at, bytes) in views {
+        let (a, b) = ((at / BLOCK).max(done), at.saturating_add(bytes).div_ceil(BLOCK).min(to));
+        if a >= b {
+            continue;
+        }
+        protect_blocks(g, done, a, &set, &note);
+        if set(a, b) {
+            note(g, a, b);
+        } else {
+            protect_blocks(g, a, b, &set, &note);
+        }
+        done = b;
+    }
+    protect_blocks(g, done, to, &set, &note);
+}
+
+/// [`protect_here`] block by block over `[from, to)`: what cannot be made
+/// read-only is noted absent where nothing is there (a hole), and held where
+/// that is a placeholder's.
+fn protect_blocks(
+    g: &Guards,
+    from: usize,
+    to: usize,
+    set: &dyn Fn(usize, usize) -> bool,
+    note: &dyn Fn(&Guards, usize, usize),
+) {
     let mut uncommitted_until = from;
     for block in from..to {
         // (Not one question a block of a region that is not there.)
