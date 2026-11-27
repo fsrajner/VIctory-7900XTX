@@ -1080,10 +1080,18 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
-            let name = String::from_utf16_lossy(&desc.Description);
+        let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let name = desc
+            .as_ref()
+            .map(|desc| {
+                String::from_utf16_lossy(&desc.Description)
+                    .trim_end_matches('\0')
+                    .to_owned()
+            })
+            .unwrap_or_default();
+        if let Some(desc) = &desc {
             tracing::info!(
-                adapter = name.trim_end_matches('\0'),
+                adapter = name.as_str(),
                 vendor = format_args!("{:#06x}", desc.VendorId),
                 device = format_args!("{:#06x}", desc.DeviceId),
                 vram_mb = desc.DedicatedVideoMemory >> 20,
@@ -1091,6 +1099,20 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         tracing::info!("host D3D12 device ready");
+        // Said once here: the device `create_preferred_device` falls back to when no
+        // adapter runs shader model 6.6, or the one `VICTORY_D3D12_ADAPTER` names, may lack it,
+        // and then the run otherwise only fails later, one refused pipeline at a time.
+        if let Ok(model) = victory_shader::emit::host::shader_model(&device)
+            && model.0 < D3D_SHADER_MODEL_6_6.0
+        {
+            tracing::error!(
+                adapter = name.as_str(),
+                shader_model = %shader_model_text(model),
+                "the host adapter does not run shader model 6.6, which every translated shader \
+                 needs, so the title's pipelines will be refused; no adapter in this PC runs it, \
+                 or VICTORY_D3D12_ADAPTER picked one that does not"
+            );
+        }
         // Said once here rather than only as one refusal per pipeline
         // (#168): without these flags nothing the title draws is made.
         if let Some(why) =
@@ -4161,6 +4183,18 @@ fn hand_back(back: &[Declared]) {
         }
         shadow.copy_back_done(declared);
     }
+}
+
+/// A shader model as people write it: 0x65 is "6.5".
+fn shader_model_text(model: D3D_SHADER_MODEL) -> String {
+    format!("{}.{}", model.0 >> 4, model.0 & 0xf)
+}
+
+#[test]
+fn shader_models_read_as_major_dot_minor() {
+    assert_eq!(shader_model_text(D3D_SHADER_MODEL_5_1), "5.1");
+    assert_eq!(shader_model_text(D3D_SHADER_MODEL_6_5), "6.5");
+    assert_eq!(shader_model_text(D3D_SHADER_MODEL_6_6), "6.6");
 }
 
 impl Host {
