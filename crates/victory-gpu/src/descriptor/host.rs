@@ -519,6 +519,19 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 
+/// Queues the flip of a slot whose texture's upload ahead of the lists has
+/// run. Lists sent before this moment read the slot by index, recorded
+/// against what it showed (the neutral texture): the flip waits until every
+/// submission begun now has finished, so none of them finds the slot changed
+/// under it (D3D12 allows a table's descriptors to change only until the
+/// list executes). The texture is shown a few frames later, not under a list
+/// in the air.
+fn queue_flip_ahead(heap: usize, index: u32, handle: u64, key: u64, late: Option<u64>, asked: u64) {
+    let after = crate::host::submissions().0;
+    let flip = Flip { after, heap, index, handle, key, late, asked };
+    FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+}
+
 /// Makes the slots whose new texture's upload has run
 /// ([`HostHeap::texture_slots_flip`]); on any thread. Not if the heap is at
 /// something else: the next texture pass does.
@@ -2415,7 +2428,8 @@ impl HostHeap {
     }
 
     /// [`HostHeap::texture_slot_show_after`] of a texture whose upload `job`
-    /// makes: shown when that has run.
+    /// makes: shown when that has run and the submissions begun by then have
+    /// finished ([`queue_flip_ahead`]; lists sent before read the slot by index).
     pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64) {
         if !self.show_later(index, handle) {
             return;
@@ -2423,10 +2437,7 @@ impl HostHeap {
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         let late = Some(crate::frame::current());
         let asked = crate::host::now_ms();
-        job.then(move || {
-            let flip = Flip { after: 0, heap, index, handle, key, late, asked };
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
-        });
+        job.then(move || queue_flip_ahead(heap, index, handle, key, late, asked));
     }
 
     /// [`HostHeap::mirror`] of a slot whose table a draw read: a texture made
@@ -6564,6 +6575,133 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         let last = first + heap.dynamic - 1;
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    /// A slot that shows the neutral texture while the upload of its own
+    /// runs ahead (`texture_slot_show_ahead`) is made from its own when the
+    /// upload has run. A submission sent before still reads it, recorded
+    /// against the neutral texture (1x1): the slot must not change under it
+    /// (a table declared DESCRIPTORS_VOLATILE may change "until the command
+    /// list executes", not while it is in the air), so the flip waits until
+    /// the submissions begun when it was queued have finished.
+    #[test]
+    fn a_slot_flipped_ahead_changes_under_a_list_in_the_air() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::{Interface, s};
+        struct Finish(u64);
+        impl Drop for Finish {
+            fn drop(&mut self) {
+                crate::host::test_finish_submission(self.0);
+            }
+        }
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let device = &host.device;
+        let index = 3u32;
+        // The title's 4x4 texture and its view (format 28, a 2D view of one level).
+        let texture = crate::resource::title_texture_for_test(4, 4, 28).expect("a title texture");
+        let record = [0u64; 4];
+        let handle = record.as_ptr() as u64;
+        let words: [u32; 10] = [28, 4, 5768, 0, 0, 1, 0, 0, 0, 0];
+        super::super::create_srv(std::ptr::null(), texture, &words, handle);
+        let key = record_key(handle);
+        let view = view_at(key as u32, (key >> 32) as u32).expect("the view is recorded");
+        // The slot shows the neutral texture until then (`show_later`).
+        {
+            let _made = heap.made.lock(index);
+            heap.made.set(index, 0);
+            assert!(neutral_for(&view, heap.at(index)).is_some(), "a neutral stand-in");
+            heap.put(index);
+        }
+        const SOURCE: &str = r#"
+#define RS "DescriptorTable(SRV(t0,numDescriptors=1,flags=DESCRIPTORS_VOLATILE)), UAV(u0)"
+Texture2D<float4> t : register(t0);
+RWByteAddressBuffer o : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    uint w, h, n;
+    t.GetDimensions(0, w, h, n);
+    o.Store(0, w);
+    o.Store(4, h);
+}
+"#;
+        // SAFETY: plain creation, recording and submission on a queue of
+        // this test's; everything named lives until the queue has run.
+        unsafe {
+            let mut code: Option<ID3DBlob> = None;
+            D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("flight"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None)
+                .expect("the pass compiles");
+            let code = code.unwrap();
+            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).unwrap();
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                    ..Default::default()
+                })
+                .unwrap();
+            let (out, data) = host.shared_buffer(256).expect("a mapped buffer");
+            std::ptr::write_bytes(data, 0, 8);
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let table = D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: heap.heap.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(index) * u64::from(heap.step),
+            };
+            list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            list.SetComputeRootDescriptorTable(0, table);
+            list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+            list.Close().unwrap();
+            // Submitted, held on the card behind a fence: a list in the air,
+            // a submission begun and not finished.
+            let sent = crate::host::test_begin_submission();
+            let gate: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let done: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Wait(&gate, 1).unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            queue.Signal(&done, 1).unwrap();
+            // Its upload has run: the flip `texture_slot_show_ahead` queues.
+            let late = Some(crate::frame::current());
+            let heap_at = std::ptr::from_ref(&heap) as usize;
+            queue_flip_ahead(heap_at, index, handle, key, late, 0);
+            heap.texture_slots_flip();
+            let flipped = heap.made.get(index) == Some(key);
+            // (A failing run does not leave the submission begun for ever.)
+            let _finish = Finish(sent);
+            // The list runs now.
+            gate.Signal(1).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            done.SetEventOnCompletion(1, event).unwrap();
+            WaitForSingleObject(event, INFINITE);
+            let read = [data.cast::<u32>().read_volatile(), data.cast::<u32>().add(1).read_volatile()];
+            assert!(device.GetDeviceRemovedReason().is_ok());
+            assert_eq!(
+                read,
+                [1, 1],
+                "the list recorded against the neutral texture read the texture shown under it (slot flipped while it was in the air: {flipped})"
+            );
+            // Afterwards it is shown: once the submission has finished, not
+            // before.
+            heap.texture_slots_flip();
+            assert_ne!(heap.made.get(index), Some(key), "not shown while a submission sent before is not finished");
+            drop(_finish);
+            heap.texture_slots_flip();
+            assert_eq!(heap.made.get(index), Some(key), "shown once nothing reads the slot");
+        }
     }
 }
 
