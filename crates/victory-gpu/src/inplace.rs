@@ -338,14 +338,27 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    // Pages shown at more than one address (theirs and ours): not tracked
+    // with userfaultfd (`crate::pagemap`), the guards keep them.
+    let mut aliased: Vec<usize> = Vec::new();
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
+            if shown.len() > 1 {
+                aliased.extend(shown.iter().copied());
+            }
             let twice = shown.len() == 2;
             v.pages_twice += usize::from(twice);
+        }
+    }
+    if aliased.is_empty() {
+        crate::pagemap::view_mapped(at, len);
+    } else {
+        for a in aliased {
+            crate::pagemap::views_forget(a, K64);
         }
     }
     // This view is writable from now on: a guard over the same bytes at
@@ -358,6 +371,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    crate::pagemap::views_forget(at, len);
     let mut v = views_mut();
     if v.views.is_empty() {
         return;

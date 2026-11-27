@@ -682,6 +682,19 @@ fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
     out.into_iter().filter_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
 }
 
+/// 4 KiB pages found written (in order) as 64 KiB pages with their parts.
+fn pages_found(found: Vec<usize>) -> Vec<(usize, u16)> {
+    let mut pages: Vec<(usize, u16)> = Vec::new();
+    for at in found {
+        let (page, part) = (at / PAGE, 1u16 << (at % PAGE / KERNEL_PAGE));
+        match pages.last_mut() {
+            Some((last, parts)) if *last == page => *parts |= part,
+            _ => pages.push((page, part)),
+        }
+    }
+    pages
+}
+
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
@@ -693,15 +706,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(0, 1);
             tally(1, ((last - first) * (PAGE >> 10)) as u64);
         }
-        let mut pages: Vec<(usize, u16)> = Vec::new();
-        for at in found {
-            let (page, part) = (at / PAGE, 1u16 << (at % PAGE / KERNEL_PAGE));
-            match pages.last_mut() {
-                Some((last, parts)) if *last == page => *parts |= part,
-                _ => pages.push((page, part)),
-            }
-        }
-        return Some(pages);
+        return Some(pages_found(found));
     }
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
@@ -1316,6 +1321,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
+    // Under Wine, view memory tracked with userfaultfd (`crate::pagemap`,
+    // VICTORY_LINUX_VIEWS): one kernel scan, no guards.
+    let tracked = if guarded { crate::pagemap::view_written(first * PAGE, last * PAGE) } else { None };
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse. With
     // renderer port #6 also view memory known as such, [`VIEWS`].)
@@ -1325,7 +1333,13 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         port6_count(P6_NOT_ASKED, 1);
     }
     let refused = protected || viewed;
-    let pages = match if refused { None } else { kernel_written(first, last) } {
+    let pages = match if let Some(found) = tracked {
+        Some(pages_found(found))
+    } else if refused {
+        None
+    } else {
+        kernel_written(first, last)
+    } {
         Some(pages) => pages,
         None => {
             guards_asked = true;
@@ -5589,13 +5603,16 @@ mod many_askers_tests {
                 });
             }
         });
-        assert!(by_bits.into_inner() > 0, "the bits answered none");
-        if port != 0 {
+        // (Tracked with userfaultfd, `crate::pagemap`, there are no guards and
+        // no bits: no write may be lost all the same, as asserted above.)
+        let tracked = crate::pagemap::views_enabled();
+        assert!(tracked || by_bits.into_inner() > 0, "the bits answered none");
+        if port != 0 && !tracked {
             let after = [super::P6_FAULTS, super::P6_GUARDS].map(port6);
             assert!(after[0] > port6_before[0] && after[1] > port6_before[1], "port 6: no fault or guard under the shared lock");
         }
-        assert!(past.into_inner() > 0, "nothing was put past the guards");
-        assert!(title_beside.into_inner() > 0, "nothing of the title's was put in beside the guards");
+        assert!(tracked || past.into_inner() > 0, "nothing was put past the guards");
+        assert!(tracked || title_beside.into_inner() > 0, "nothing of the title's was put in beside the guards");
         // (The view stays: at its address other tests' memory would be told
         // of these writes.)
     }
