@@ -686,6 +686,23 @@ fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    // Under Wine, asked of Linux directly where that is on (`crate::pagemap`).
+    if let Some(found) = crate::pagemap::written(first * PAGE, last * PAGE) {
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(0, 1);
+            tally(1, ((last - first) * (PAGE >> 10)) as u64);
+        }
+        let mut pages: Vec<(usize, u16)> = Vec::new();
+        for at in found {
+            let (page, part) = (at / PAGE, 1u16 << (at % PAGE / KERNEL_PAGE));
+            match pages.last_mut() {
+                Some((last, parts)) if *last == page => *parts |= part,
+                _ => pages.push((page, part)),
+            }
+        }
+        return Some(pages);
+    }
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {
@@ -748,9 +765,22 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// walking the pages between them costs less than another kernel call (a
 /// call that resets written pages costs 30-70 microseconds whatever the
 /// range).
-const AHEAD_GAP: usize = (8 << 20) / PAGE;
-/// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
-const AHEAD_MAX: usize = (1 << 30) / PAGE;
+/// `VICTORY_AHEAD_GAP_KIB` sets it (default 8 MiB): under Wine an asking
+/// costs by the bytes it walks, not by the call.
+fn ahead_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_AHEAD_GAP_KIB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(8 << 20, |k| k << 10) / PAGE
+    })
+}
+/// The most one asking covers (its answer needs 8 bytes per 4 KiB page);
+/// `VICTORY_AHEAD_MAX_MIB` (default 1 GiB).
+fn ahead_max() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_AHEAD_MAX_MIB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(1 << 30, |m| m.max(1) << 20) / PAGE
+    })
+}
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -788,8 +818,8 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
+            && pieces[k].0 <= last + ahead_gap()
+            && last.max(pieces[k].1) - first <= ahead_max()
         {
             last = last.max(pieces[k].1);
             k += 1;
@@ -2759,13 +2789,13 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // about at every refresh, ~30 µs each under Wine).
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, first + 1)
-            || VIEWS.any(first, first + 1)
+            || known_by_views() && VIEWS.any(first, first + 1)
             || {
                 // (Renderer port #6: shared, a look only.)
                 let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
                 if port_guard() { of(&guards_timed_shared()) } else { of(&guards_timed()) }
             }
-            || crate::inplace::cover(start, 1) != crate::inplace::Cover::None);
+            || known_by_views() && crate::inplace::cover(start, 1) != crate::inplace::Cover::None);
     if !known && !is_view(start, end) {
         return None;
     }
@@ -3159,7 +3189,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
     // views are mostly of one 64 KiB page: a run over several of them was
     // one call bound to fail, then one per block. The runtime knows its
     // views: one call per view, and block by block only where none is.
-    let views = crate::inplace::views_in(from * BLOCK, (to - from) * BLOCK);
+    let views = if per_view() { crate::inplace::views_in(from * BLOCK, (to - from) * BLOCK) } else { Vec::new() };
     if views.len() <= 1 {
         if set(from, to) {
             note(g, from, to);
@@ -3183,6 +3213,22 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         done = b;
     }
     protect_blocks(g, done, to, &set, &note);
+}
+
+/// Whether [`guard`] takes a range the runtime mapped a view at (or port #6
+/// knows for one) for a view without asking (`VICTORY_GUARD_KNOWN_VIEWS=1`).
+/// Off: measured slower under Wine (2026-11-27, 206 against 102 ms a frame
+/// with [`per_view`]; the views' lock is the mapping threads' too).
+fn known_by_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_KNOWN_VIEWS").is_some_and(|v| v == "1"))
+}
+
+/// Whether [`protect_here`] protects one view at a time
+/// (`VICTORY_PROTECT_PER_VIEW=1`). Off: see [`known_by_views`].
+fn per_view() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PROTECT_PER_VIEW").is_some_and(|v| v == "1"))
 }
 
 /// [`protect_here`] block by block over `[from, to)`: what cannot be made
@@ -3755,6 +3801,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::pagemap::memory_released(at, len);
     {
         let first = at / BLOCK;
         // A whole release (`len` 0) of a placeholder: its extent is known.
