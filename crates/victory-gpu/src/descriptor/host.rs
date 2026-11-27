@@ -1588,6 +1588,12 @@ pub(crate) fn probe_view_limit() {
             raw_twins = twins,
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
+        if !twins && crate::port_cbv::on() {
+            tracing::warn!(
+                views,
+                "VICTORY_PORT_CBV=1: host view heaps have no raw twins; table constant buffers will be copied as before (root constant buffers still read as root SRVs)"
+            );
+        }
         victory_shader::emit::set_view_heap_limit(views - 1);
     });
 }
@@ -4251,7 +4257,7 @@ fn constant_twinned(
     gpu: u64,
     size: u32,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    twin: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> bool {
     let Some(host) = host() else { return false };
     // SAFETY: a live buffer.
@@ -4269,32 +4275,71 @@ fn constant_twinned(
         D3D12_CONSTANT_BUFFER_VIEW_DESC::default()
     };
     let bytes = u64::from(constant_bytes(size)).min(room) & !3;
+    let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: offset / 4,
+                NumElements: (bytes / 4) as u32,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            },
+        },
+    };
     // SAFETY: slots of our heaps; the ranges lie in the live buffer.
     unsafe {
         host.device.CreateConstantBufferView(Some(&cbv), at);
-        if let Some(twin) = twin {
-            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_TYPELESS,
-                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_SRV {
-                        FirstElement: offset / 4,
-                        NumElements: (bytes / 4) as u32,
-                        StructureByteStride: 0,
-                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                    },
-                },
-            };
-            if bytes == 0 {
-                null_buffer_view(twin);
-            } else {
-                host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
-            }
-            crate::port_cbv::twinned();
+        if bytes == 0 {
+            null_buffer_view(twin);
+        } else {
+            host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
     }
+    crate::port_cbv::twinned();
     true
+}
+
+/// Makes the host descriptor for a constant buffer view, using raw twins under
+/// renderer port 5 only when a twin slot is present (otherwise translated
+/// shaders read the primary CBV slot, which requires 256-byte alignment).
+fn make_constant(
+    address: u64,
+    size: u32,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    port_cbv: bool,
+) -> Option<Kept> {
+    let host = host()?;
+    let device = &host.device;
+    let shadow = crate::shadow::find(address, u64::from(size))?;
+    let gpu = shadow.gpu(address);
+    if port_cbv && let Some(twin) = twin {
+        // Renderer port 5: shaders read constant buffers as raw bytes
+        // through the twin; a constant buffer view there would be read
+        // raw, with no end on AMD.
+        return constant_twinned(&shadow.buffer, gpu, size, at, twin).then(|| Some(shadow.buffer.clone()));
+    }
+    if gpu % 256 != 0 {
+        once!(
+            address = format_args!("{address:#x}"),
+            "constant buffer not 256-byte aligned on the host"
+        );
+        return None;
+    }
+    let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        BufferLocation: gpu,
+        SizeInBytes: constant_bytes(size),
+    };
+    // SAFETY: slots of our heap; the range lies in the host copy.
+    unsafe {
+        device.CreateConstantBufferView(Some(&desc), at);
+        if let Some(twin) = twin {
+            device.CreateConstantBufferView(Some(&desc), twin);
+        }
+    }
+    Some(Some(shadow.buffer.clone()))
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
@@ -4314,35 +4359,7 @@ fn make_twinned(
     let host = host()?;
     let device = &host.device;
     match view {
-        &View::Constant(address, size) => {
-            let shadow = crate::shadow::find(address, u64::from(size))?;
-            let gpu = shadow.gpu(address);
-            if crate::port_cbv::on() {
-                // Renderer port 5: shaders read constant buffers as raw bytes
-                // through the twin; a constant buffer view there would be read
-                // raw, with no end on AMD.
-                return constant_twinned(&shadow.buffer, gpu, size, at, twin).then(|| Some(shadow.buffer.clone()));
-            }
-            if gpu % 256 != 0 {
-                once!(
-                    address = format_args!("{address:#x}"),
-                    "constant buffer not 256-byte aligned on the host"
-                );
-                return None;
-            }
-            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                BufferLocation: gpu,
-                SizeInBytes: constant_bytes(size),
-            };
-            // SAFETY: slots of our heap; the range lies in the host copy.
-            unsafe {
-                device.CreateConstantBufferView(Some(&desc), at);
-                if let Some(twin) = twin {
-                    device.CreateConstantBufferView(Some(&desc), twin);
-                }
-            }
-            Some(Some(shadow.buffer.clone()))
-        }
+        &View::Constant(address, size) => make_constant(address, size, at, twin, crate::port_cbv::on()),
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
             if let Some(copy) = crate::resource::host_copy(resource) {
@@ -5373,6 +5390,31 @@ mod tests {
         assert_eq!(constant_bytes(480), 512);
         assert_eq!(constant_bytes(64 << 10), 64 << 10);
         assert_eq!(constant_bytes(u32::MAX), 64 << 10);
+    }
+
+    /// Under renderer port 5 (`VICTORY_PORT_CBV=1`), hosts without raw twins
+    /// (such as NVIDIA's 1M view heap cap) read constant buffers from the
+    /// primary CBV slot, so an unaligned constant buffer must be refused rather
+    /// than silently replaced with a null CBV; with a twin slot, 16-byte
+    /// alignment suffices.
+    #[test]
+    fn port_cbv_without_twin_rejects_unaligned_constant_buffer() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let memory = vec![0u8; 2 << 20];
+        let at = (memory.as_ptr() as u64).next_multiple_of(64 << 10);
+        // Without a twin: 256-byte aligned succeeds, 16-byte aligned fails.
+        assert!(make_constant(at, 256, heap.cpu(0), None, true).is_some());
+        assert!(make_constant(at + 16, 256, heap.cpu(0), None, true).is_none());
+        // With a twin: 16-byte aligned succeeds, 8-byte aligned fails.
+        assert!(make_constant(at + 16, 256, heap.cpu(0), Some(heap.cpu(1)), true).is_some());
+        assert!(make_constant(at + 8, 256, heap.cpu(0), Some(heap.cpu(1)), true).is_none());
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     /// A null 3D UAV made on the real device leaves it alive.
