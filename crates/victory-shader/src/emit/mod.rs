@@ -102,6 +102,8 @@ mod threading;
 pub mod validator;
 #[cfg(all(test, windows))]
 mod probe_tests;
+#[cfg(test)]
+mod random_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
