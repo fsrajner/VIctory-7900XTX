@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# A linux-belobug ág (Belobug + avatarmanz "renderer port" vonal) indítója Linuxra (umu-run + Proton).
+# A fork nem ismeri a victory-play.exe-t: "victory.exe run <exe> --execute" indul, a beállítások
+# környezeti változókból jönnek (mint a fork scripts/play.ps1-ében). A napló (stderr) egy .bat-on
+# át kerül a logs/run-<idő>.log fájlba, mert umu alatt a Windows-os stderr nem jön vissza.
+#
+# Használat: port-linux.sh [preset]
+#   fsr4k   RT + FSR 4 Quality 1440p→4K, a fork alapbeállításaival (alap)
+#   Minden presetben alap: VICTORY_PORT_CONSTANTS=1 + VICTORY_WIDE_THREADS=5 (lásd lent). A port 1 Wine
+#   alatt csak a linux-belobug2 c6af342f+ buildekkel jó (p2 és újabb); régebbi VICTORY_EXE-vel (c2, c1, ...)
+#   adj VICTORY_PORT_CONSTANTS=0-t, különben fekete kép.
+#   ports   ugyanez az összes renderer-patchcsel (VICTORY_PORT_CONSTANTS/DESCRIPTORS/CBV/GUARD/JOURNAL=1) — Linuxon mérve sokkal lassabb (421 vs 178 ms)
+#   safe    RT + FSR 4, a fork "-Safe" módja (az újabb gyorsítások nélkül)
+#   noRT    FSR 4, ray tracing nélkül
+# Környezet: minden VICTORY_* átmegy (a preset csak az üres értékeket tölti ki).
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=/dev/null
+source "$HERE/linux.conf"
+to_win() { printf 'Z:%s' "${1//\//\\}"; }
+
+preset=${1:-fsr4k}
+set_default() { [[ -n ${!1:-} ]] || export "$1=$2"; }
+# A fork scripts/play.ps1 alapbeállításai.
+base() {
+    for kv in VICTORY_TEXTURE_NO_WAIT=1 VICTORY_RELAY=2 VICTORY_WIDE_BACK=1 VICTORY_CARD_REHASH_RUNS=1 \
+        VICTORY_JOIN_COPIES=1 VICTORY_INDIRECT_WINDOW=1 VICTORY_RELAY_COPY=1 VICTORY_CARD_STEPS=2 \
+        VICTORY_INDIRECT_BATCH=2 VICTORY_MAP_THREADS=1 VICTORY_TITLE_PRIORITIES=0 VICTORY_CARD_AWAKE=1 \
+        VICTORY_SHOW_AFTER=1 VICTORY_AMBIENT=0.8 VICTORY_FSR_4K=quality; do
+        set_default "${kv%%=*}" "${kv#*=}"
+    done
+}
+fast() { set_default VICTORY_THIN 1; set_default VICTORY_JOIN_PARTS 8; set_default VICTORY_UPLOAD_AHEAD 1; }
+rt() { set_default VICTORY_BVH_BUILDER 1; set_default VICTORY_AMBIENT_RT 0.7,1.5; }
+case $preset in
+    fsr4k) base; fast; rt ;;
+    ports) base; fast; rt
+        for p in CONSTANTS DESCRIPTORS CBV GUARD JOURNAL; do set_default "VICTORY_PORT_$p" 1; done ;;
+    safe) base; rt; set_default VICTORY_UNDER_WIDE 0; set_default VICTORY_LAND_ECHO 0 ;;
+    noRT) base; fast ;;
+    -h | --help | help) awk 'NR > 1 && /^#/ { print; next } NR > 1 { exit }' "$0"; exit 0 ;;
+    *) echo "Ismeretlen preset: $preset (port-linux.sh --help)" >&2; exit 2 ;;
+esac
+
+export WINEPREFIX="$WINEPREFIX_DIR" GAMEID=0 PROTONFIXES_DISABLE=1
+export PROTONPATH="${PROTONPATH:-$PROTONPATH_RUN}"
+# FSR 4: a Proton amdxc64.dll shimje ezzel tölti be az AMD driver-providert (4.1.1) a prefixből.
+export FSR4_UPGRADE="${FSR4_UPGRADE:-1}"
+export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-16G}"
+# A játék GPU-watchdogja 30 s frame nélkül leállítja a futást; 600 s (csak az ismert retail buildben).
+export VICTORY_WATCHDOG_S="${VICTORY_WATCHDOG_S-600}"
+# Proton: native Linux system calls from code at 0x7001_0000_0000+ (the runtime's VICTORY_LINUX_* ways).
+export WINE_HACK_NATIVE_SYSCALLS="${WINE_HACK_NATIVE_SYSCALLS-1}"
+# A runtime Linux-natív útjai (mérve 2026-11-27: 207 -> 82 ms/frame medián): natív syscall + PAGEMAP_SCAN.
+export VICTORY_LINUX_SYSCALLS="${VICTORY_LINUX_SYSCALLS-1}" VICTORY_LINUX_SCAN="${VICTORY_LINUX_SCAN-1}"
+# Linux-mérés 2026-11-27 (linux-belobug2 + c6af342f/d023afd2, idő alapú ab2.sh): a port 1 Wine alatt
+# helyben tartja a 185 MB-os konstans-heapet (a kép ugyanaz), az 5 wide-szál a frissítéseket osztja szét;
+# a c2 buildhez képest 150 -> 120 ms/frame, betöltés 80-107 -> 43 s. Kikapcsolás: =0 / =2.
+export VICTORY_PORT_CONSTANTS="${VICTORY_PORT_CONSTANTS-1}" VICTORY_WIDE_THREADS="${VICTORY_WIDE_THREADS-5}"
+# Útvonalak (a fork victory.toml helyett): a régi ág adataitól külön.
+mkdir -p "$HERE/cache-port" "$HERE/data-port" "$HERE/logs"
+export VICTORY_GAME_DIR="${VICTORY_GAME_DIR:-$(to_win "$(dirname "$GAME_EXE_SAVED")")}"
+export VICTORY_CACHE_DIR="${VICTORY_CACHE_DIR:-$(to_win "$HERE/cache-port")}"
+export VICTORY_DATA_DIR="${VICTORY_DATA_DIR:-$(to_win "$HERE/data-port")}"
+export VICTORY_FIDELITYFX_DIR="${VICTORY_FIDELITYFX_DIR:-$(to_win "$HERE/fidelityfx")}"
+export VICTORY_LOG="${VICTORY_LOG:-info}"
+drv_src="$HERE/fidelityfx/amdxcffx64.dll" drv_dst="$WINEPREFIX_DIR/drive_c/windows/system32/amdxcffx64.dll"
+if [[ -f $drv_src && -d ${drv_dst%/*} ]] && ! cmp -s "$drv_src" "$drv_dst"; then cp -f "$drv_src" "$drv_dst"; fi
+dc_src="$HERE/tools/d3dcompiler/d3dcompiler_47.dll" dc_dst="$WINEPREFIX_DIR/drive_c/windows/system32/d3dcompiler_47.dll"
+if [[ -f $dc_src && -d ${dc_dst%/*} ]] && ! cmp -s "$dc_src" "$dc_dst"; then cp -f "$dc_src" "$dc_dst.new" && mv -f "$dc_dst.new" "$dc_dst"; fi
+
+[[ -f $GAME_EXE_SAVED ]] || { echo "Nincs meg a játék exe: '$GAME_EXE_SAVED' (linux.conf)" >&2; exit 1; }
+stamp=$(date +%s%3N)
+log="$HERE/logs/run-$stamp-port.log" bat="$HERE/logs/run-$stamp-port.bat"
+printf '@echo off\r\n"%s" run "%s" --execute --console series-x > "%s" 2>&1\r\n' \
+    "$(to_win "${VICTORY_EXE:-$HERE/victory.exe}")" "$(to_win "$GAME_EXE_SAVED")" "$(to_win "$log")" >"$bat"
+to_win "$log" >"$HERE/logs/latest.txt"
+echo "Napló: $log  (preset: $preset)"
+umu-run cmd.exe /c "$(to_win "$bat")"
+status=$?
+rm -f "$bat"
+exit $status
