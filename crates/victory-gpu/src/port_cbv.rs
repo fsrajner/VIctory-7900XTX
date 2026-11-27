@@ -20,7 +20,11 @@
 //! before (the twin of their slot is a raw view of the copy, as it was).
 //! The twin of a title slot that holds a constant buffer view is a raw view
 //! of its bytes too (it was a constant buffer view: a raw read through one
-//! on AMD has no end).
+//! on AMD has no end). On hosts whose shader-visible view heaps have no raw
+//! twins (such as GPUs capped at 1,000,000 views, or with `VICTORY_RAW_VIEWS=0`),
+//! translated shaders read table constant buffers as regular CBVs, so table
+//! constant buffers fall back to copies while root constant buffers still run
+//! as root SRVs.
 //!
 //! What it assumes: what the card reads of a constant buffer at a draw is
 //! what the title's CPU wrote before it submitted, as for every other title
@@ -37,13 +41,24 @@ pub(crate) fn on() -> bool {
     victory_shader::emit::constants_raw()
 }
 
+/// Whether host view heaps hold raw twins (`victory_shader::emit::raw_views`).
+/// Hosts capped at 1,000,000 shader-visible views (such as NVIDIA) or runs with
+/// `VICTORY_RAW_VIEWS=0` have no raw twins.
+pub(crate) fn has_raw_twins() -> bool {
+    victory_shader::emit::raw_views() != 0
+}
+
+fn table_in_place(port_on: bool, place_on: bool, raw_twins: bool) -> bool {
+    port_on && place_on && raw_twins
+}
+
 /// Whether a table's constant buffer in title memory in place is given to the
-/// card where it is (on with the port; `VICTORY_PORT_CBV_PLACE=0`: copied as
-/// before, and read through the raw twin all the same). With
-/// `VICTORY_AB=<s>,VICTORY_PORT_CBV_PLACE` (diagnostics builds) on and off
-/// while the title runs: both sides measured in one run.
+/// card where it is (on with the port when host view heaps have raw twins;
+/// `VICTORY_PORT_CBV_PLACE=0`: copied as before, and read through the raw twin
+/// all the same). With `VICTORY_AB=<s>,VICTORY_PORT_CBV_PLACE` (diagnostics
+/// builds) on and off while the title runs: both sides measured in one run.
 pub(crate) fn in_place_on() -> bool {
-    on() && crate::toggled!("VICTORY_PORT_CBV_PLACE")
+    table_in_place(on(), crate::toggled!("VICTORY_PORT_CBV_PLACE"), has_raw_twins())
 }
 
 /// Since the last line: tables' constant buffers given in place, their bytes;
@@ -79,6 +94,13 @@ pub(crate) fn log(frames: f64) {
     if !on() {
         return;
     }
+    if !has_raw_twins() {
+        tracing::info!(
+            "renderer port 5 (VICTORY_PORT_CBV=1): table constant buffers copied as before \
+             (host view heaps have no raw twins; root constant buffers still read as root SRVs)"
+        );
+        return;
+    }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames.max(1e-9)).collect();
     tracing::info!(
         "renderer port 5 (VICTORY_PORT_CBV=1) per frame: {:.0} tables' constant buffers read by the card in place ({:.1} KB not copied, \
@@ -101,5 +123,13 @@ mod tests {
         assert!(raw_ok(0x3500_0100));
         assert!(!raw_ok(0x3500_0008));
         assert!(!raw_ok(0x3500_0004));
+    }
+
+    #[test]
+    fn table_in_place_requires_raw_twins() {
+        assert!(table_in_place(true, true, true));
+        assert!(!table_in_place(true, true, false));
+        assert!(!table_in_place(true, false, true));
+        assert!(!table_in_place(false, true, true));
     }
 }
