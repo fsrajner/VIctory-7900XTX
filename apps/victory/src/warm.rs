@@ -2,7 +2,7 @@
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -24,6 +24,13 @@ const SLOW_MS: f64 = 1000.0;
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
+}
+
+fn read_status_list(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(String::new()),
+        result => result.with_context(|| format!("reading {}", path.display())),
+    }
 }
 
 fn select_pipelines(
@@ -60,7 +67,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join(known::WARM_BAD_FILE);
     let keys = known::keys(&dir);
-    let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
+    let listed = read_status_list(&done_file)?;
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
         if let Some((of, key)) = line.split_once(' ')
@@ -72,10 +79,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let bad: HashSet<String> = if known::bad_list_disabled() {
         HashSet::new()
     } else {
-        let text = std::fs::read_to_string(&bad_file).unwrap_or_default();
+        let text = read_status_list(&bad_file)?;
         known::parse_bad_keys(&text, &fingerprint)
     };
-    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+    let early = read_status_list(&dir.join("early-pipelines.txt"))?;
     let early: HashSet<&str> = early.lines().collect();
     let all = select_pipelines(&keys, &done, &bad, &early, again, used, limit);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());

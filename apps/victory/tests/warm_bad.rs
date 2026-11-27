@@ -2,9 +2,9 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 
-fn run_warm(root: &Path, cache: &Path, extra_env: &[(&str, &str)], args: &[&str]) -> String {
+fn warm_output(root: &Path, cache: &Path, extra_env: &[(&str, &str)], args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_victory"));
     command
         .current_dir(root)
@@ -21,9 +21,41 @@ fn run_warm(root: &Path, cache: &Path, extra_env: &[(&str, &str)], args: &[&str]
     for (key, value) in extra_env {
         command.env(key, value);
     }
-    let output = command.output().unwrap();
+    command.output().unwrap()
+}
+
+fn run_warm(root: &Path, cache: &Path, extra_env: &[(&str, &str)], args: &[&str]) -> String {
+    let output = warm_output(root, cache, extra_env, args);
     assert!(output.status.success(), "{output:?}");
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn warm_reports_unreadable_status_lists() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let pipelines = cache.join("pipelines");
+    fs::create_dir_all(&pipelines).unwrap();
+
+    for name in ["warm-done.txt", "warm-bad.txt", "early-pipelines.txt"] {
+        let path = pipelines.join(name);
+        fs::write(&path, [0xff]).unwrap();
+        let output = warm_output(root.path(), &cache, &[], &["--limit", "0", "--used"]);
+        assert!(!output.status.success(), "{name}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(name),
+            "{output:?}"
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    fs::write(pipelines.join("warm-bad.txt"), [0xff]).unwrap();
+    run_warm(
+        root.path(),
+        &cache,
+        &[("VICTORY_WARM_BAD", "0")],
+        &["--limit", "0"],
+    );
 }
 
 fn parse_fingerprint(stdout: &str) -> String {
