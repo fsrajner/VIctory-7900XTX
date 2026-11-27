@@ -398,8 +398,11 @@ pub struct UserData {
 /// numbers they compute (`lower::with_mask_ops_on_numbers`), and only such
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
+///
+/// A panic of the translator is caught and the program refused with
+/// [`ShaderError::Panicked`] ([`contained`]).
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_plain(container) {
+    contained(|| match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
         }
@@ -407,6 +410,29 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
             lower::with_mask_ops_on_numbers(|| translate_plain(container))
         }
         other => other,
+    })
+}
+
+/// Runs a translation, a panic in it an error: the program is refused as one
+/// that does not translate and the title goes on. Translations run where the
+/// title creates a pipeline, inside its call into us, where a panic cannot
+/// unwind and ends the process (a crash without a report), and on the pipeline
+/// workers and `victory shaders`' threads, where one program would stop all.
+/// Overflow and index checks have found such panics (random-input testing).
+/// The thread's lowering switches are put back on the way out (`lower`), so
+/// the next translation on the thread is as it would be without this one.
+/// (The panic hook still prints the panic where the process prints them.)
+pub fn contained<R>(translate: impl FnOnce() -> Result<R, ShaderError>) -> Result<R, ShaderError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(translate)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let what = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "a panic without a message".to_owned());
+            Err(ShaderError::Panicked(what))
+        }
     }
 }
 
@@ -440,7 +466,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// [`emit`] with the same second tries as [`translate`] (first halves of
 /// interpolations as pairs, mask operations on numbers), for tools that
-/// run the stages themselves.
+/// run the stages themselves; a panic is a refusal as there ([`contained`]).
 pub fn emit_with_retries(
     c: &Container,
     native: &NativeProgram,
@@ -449,7 +475,7 @@ pub fn emit_with_retries(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
-    match emit(c, native, p, st, io, res) {
+    contained(|| match emit(c, native, p, st, io, res) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| emit(c, native, p, st, io, res))
         }
@@ -457,7 +483,7 @@ pub fn emit_with_retries(
             lower::with_mask_ops_on_numbers(|| emit(c, native, p, st, io, res))
         }
         other => other,
-    }
+    })
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -2743,11 +2769,11 @@ mod barycentric_tests {
     use crate::native::{PsInput, StageIo, Usage};
 
     /// `SPI_PS_INPUT_ADDR` bits: PERSP_CENTER, LINEAR_CENTER.
-    const PERSP_CENTER: u32 = 1 << 1;
+    pub(super) const PERSP_CENTER: u32 = 1 << 1;
     const LINEAR_CENTER: u32 = 1 << 5;
 
     /// `exp mrt0, v<r>, v<r>, v<r>, v<r> done vm`.
-    fn exp_mrt0(r: u32) -> [u32; 2] {
+    pub(super) fn exp_mrt0(r: u32) -> [u32; 2] {
         [0xF800_180F, r * 0x0101_0101]
     }
 
@@ -2756,7 +2782,7 @@ mod barycentric_tests {
         3 << 25 | dst << 17 | b << 9 | (256 + a)
     }
 
-    fn element(name: &str, kind: u8, row: u32) -> SigElement {
+    pub(super) fn element(name: &str, kind: u8, row: u32) -> SigElement {
         SigElement {
             name: name.into(),
             index: 0,
@@ -2777,7 +2803,7 @@ mod barycentric_tests {
         pixel_with_inputs(words, input_addr, &[element("TEXCOORD", 0, 0)])
     }
 
-    fn pixel_with_inputs(words: &[u32], input_addr: u32, inputs: &[container::SigElement]) -> Result<HostShader, ShaderError> {
+    pub(super) fn pixel_with_inputs(words: &[u32], input_addr: u32, inputs: &[container::SigElement]) -> Result<HostShader, ShaderError> {
         let native = NativeProgram {
             stage: HwStage::Ps,
             wave64: false,
@@ -3201,5 +3227,57 @@ mod barycentric_tests {
         let [e0, e1] = exp_mrt0(4);
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
+    }
+}
+
+#[cfg(test)]
+mod contain_tests {
+    use super::barycentric_tests::{PERSP_CENTER, element, exp_mrt0, pixel_with_inputs};
+    use super::{ShaderError, contained, lower};
+
+    /// A pixel program that translates: an input moved to the target.
+    fn translated() -> Vec<u8> {
+        let [e0, e1] = exp_mrt0(3);
+        // v_interp_mov_f32 v3, p0, attr0.z; exp mrt0 v3 x4; s_endpgm
+        let words = [0xC80E_0202, e0, e1, 0xBF81_0000];
+        pixel_with_inputs(&words, PERSP_CENTER, &[element("TEXCOORD", 0, 0)])
+            .expect("the program translates")
+            .dxil
+    }
+
+    #[test]
+    fn a_panic_in_a_translation_is_a_refusal_and_leaves_no_switch_on() {
+        assert_eq!(lower::switches(), [false; 4]);
+        let got: Result<(), ShaderError> = contained(|| {
+            lower::with_first_half_pairs(|| {
+                lower::with_mask_ops_on_numbers(|| {
+                    lower::with_local_waves_any(|| panic!("index out of bounds"))
+                })
+            })
+        });
+        assert_eq!(got, Err(ShaderError::Panicked("index out of bounds".into())));
+        assert_eq!(lower::switches(), [false; 4], "every switch is put back on unwind");
+        let formatted: Result<(), ShaderError> = contained(|| panic!("slot {}", 7));
+        assert_eq!(formatted, Err(ShaderError::Panicked("slot 7".into())));
+    }
+
+    #[test]
+    fn a_switch_set_outside_stays_as_it_was() {
+        lower::with_first_half_pairs(|| {
+            let _: Result<(), ShaderError> =
+                contained(|| lower::with_local_waves(|| panic!("inner")));
+            assert_eq!(lower::switches(), [false, false, true, false]);
+        });
+        assert_eq!(lower::switches(), [false; 4]);
+    }
+
+    #[test]
+    fn a_translation_after_a_caught_panic_is_the_same() {
+        let before = translated();
+        let _: Result<(), ShaderError> = contained(|| {
+            lower::with_first_half_pairs(|| lower::with_local_waves_any(|| panic!("mid-lowering")))
+        });
+        assert_eq!(translated(), before);
+        assert!(contained(|| Ok::<_, ShaderError>(translated())).is_ok_and(|d| d == before));
     }
 }

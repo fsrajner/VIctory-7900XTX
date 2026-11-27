@@ -1454,10 +1454,7 @@ thread_local! {
 /// thread group gets per-half results. The last resort for programs that
 /// do not translate otherwise.
 pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_ANY.replace(true);
-    let r = with_local_waves(f);
-    LOCAL_ANY.set(was);
-    r
+    with_switch(&LOCAL_ANY, || with_local_waves(f))
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -1477,10 +1474,33 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_WAVES.replace(true);
-    let r = f();
-    LOCAL_WAVES.set(was);
-    r
+    with_switch(&LOCAL_WAVES, f)
+}
+
+/// A thread's lowering switch.
+type Switch = std::thread::LocalKey<std::cell::Cell<bool>>;
+
+/// Runs `f` with this thread's `switch` on and puts it back as it was
+/// afterwards, also when `f` panics: a translation that panics is caught
+/// (`emit::translate`), and the next one on the same worker thread must not
+/// be lowered with a switch that only the failed one asked for (its output
+/// would differ from what the shader cache's key says it is).
+fn with_switch<R>(switch: &'static Switch, f: impl FnOnce() -> R) -> R {
+    struct Restore(&'static Switch, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _restore = Restore(switch, switch.replace(true));
+    f()
+}
+
+/// The thread's lowering switches ([`with_local_waves`], [`with_local_waves_any`],
+/// [`with_first_half_pairs`], [`with_mask_ops_on_numbers`]), for tests.
+#[cfg(test)]
+pub(super) fn switches() -> [bool; 4] {
+    [LOCAL_WAVES.get(), LOCAL_ANY.get(), FIRST_HALF_PAIRS.get(), MASK_OPS_ON_NUMBERS.get()]
 }
 
 /// `VICTORY_F16_NEAREST=1`: the results of 16-bit float operations (`v_add_f16`,
@@ -1555,10 +1575,7 @@ thread_local! {
 /// pair they start: the translation of a program refused with
 /// [`FIRST_HALF`] (`VICTORY_FIRST_HALF=0`: refused again, as before).
 pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
-    let before = FIRST_HALF_PAIRS.replace(true);
-    let result = translate();
-    FIRST_HALF_PAIRS.set(before);
-    result
+    with_switch(&FIRST_HALF_PAIRS, translate)
 }
 
 thread_local! {
@@ -1573,10 +1590,7 @@ thread_local! {
 /// program refused with [`MASK_ELSEWHERE`] and only of such a program, so
 /// no program that translated without it changes.
 pub(super) fn with_mask_ops_on_numbers<R>(translate: impl FnOnce() -> R) -> R {
-    let before = MASK_OPS_ON_NUMBERS.replace(true);
-    let result = translate();
-    MASK_OPS_ON_NUMBERS.set(before);
-    result
+    with_switch(&MASK_OPS_ON_NUMBERS, translate)
 }
 
 pub(super) fn host_max_wave() -> u32 {

@@ -45,4 +45,9 @@ pub enum ShaderError {
     /// Valid code the translator cannot handle yet: an opcode name or a construct.
     #[error("GFX10 code at {offset:#x}: {what} is not supported")]
     Unsupported { offset: usize, what: &'static str },
+    /// The translator panicked on this program (a bug of ours, not of the
+    /// shader): the program is refused like one that does not translate,
+    /// instead of the panic ending the title (`emit::translate`).
+    #[error("the translator failed on this program: {0}")]
+    Panicked(String),
 }
