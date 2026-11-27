@@ -576,6 +576,12 @@ pub fn batch_clamps(
                     (written, dirty) = (true, true);
                 }
             }
+            // An indirect dispatch whose arguments were not rewritten is
+            // still compute work: later clamps must observe its writes.
+            Cmd::Indirect { .. } if compute.contains(&bound) => {
+                (written, dirty) = (true, true);
+                out.push(c);
+            }
             Cmd::Dispatch { .. } => {
                 (written, dirty) = (true, true);
                 out.push(c);
@@ -660,6 +666,103 @@ mod tests {
             barriers_only(list.clone()),
             vec![list[0].clone(), list[2].clone()]
         );
+    }
+
+    #[test]
+    fn unclamped_indirect_compute_preserves_batch_order() {
+        let clamp = |kind, offset, records, source| {
+            let view = |param, res| Cmd::RootView {
+                graphics: false,
+                kind: 2,
+                param,
+                va: Va::At { res, offset: 0 },
+            };
+            vec![
+                barriers(&[uav(0), moved(5, 0x200, 8)]),
+                Cmd::RootSignature {
+                    graphics: false,
+                    root: 8,
+                },
+                pso(9),
+                Cmd::Constants {
+                    graphics: false,
+                    param: 0,
+                    offset: 0,
+                    values: vec![kind, 32, records, offset, 0, 0],
+                },
+                view(1, source),
+                view(2, source),
+                view(3, 5),
+                view(4, 6),
+                go(),
+                barriers(&[uav(0), moved(5, 8, 0x200)]),
+            ]
+        };
+        let run = |at| Cmd::Indirect {
+            signature: 1,
+            most: 1,
+            args: 5,
+            at,
+            count: 0,
+            count_at: 0,
+        };
+        let (clamps, compute) = (HashSet::from([9]), HashSet::from([1]));
+        // An indirect execution outside the rewritten scratch buffers can
+        // still produce the next clamp's arguments. Like a direct dispatch,
+        // it must close the window at a global wait, or before a draw (and
+        // before another dispatch in careful mode). Graphics executions
+        // alone do not dirty the compute window.
+        for producer in [1, 2] {
+            for wait in [false, true] {
+                for kind in [2, 10] {
+                    for careful in [false, true] {
+                        let indirect = Cmd::Indirect {
+                            signature: 17,
+                            most: 1,
+                            args: 47,
+                            at: 32,
+                            count: 0,
+                            count_at: 0,
+                        };
+                        let mut list = clamp(10, 0, 1, 70);
+                        list.extend([pso(2), run(0), pso(producer), indirect.clone()]);
+                        if wait {
+                            list.push(barriers(&[uav(0)]));
+                        }
+                        list.extend(clamp(kind, 64, 1, 70));
+                        list.extend([pso(if kind == 2 { 1 } else { 2 }), run(0)]);
+                        let mut jobs = Vec::new();
+                        let (out, done) =
+                            batch_clamps(list, &clamps, &compute, 99, careful, &mut jobs);
+                        let split = producer == 1 && (wait || kind != 2 || careful);
+                        let context = format!(
+                            "producer {producer}, wait {wait}, kind {kind}, careful {careful}"
+                        );
+                        assert_eq!(done.batches, if split { 2 } else { 1 }, "{context}");
+                        assert_eq!((done.clamps, done.jobs), (2, 2), "{context}");
+                        assert_eq!(
+                            out.iter().filter(|c| **c == indirect).count(),
+                            1,
+                            "{context}"
+                        );
+                        let producer_at = out.iter().position(|c| *c == indirect).unwrap();
+                        let passes: Vec<usize> = out
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, c)| (*c == pso(BATCH)).then_some(i))
+                            .collect();
+                        assert!(passes[0] < producer_at, "{context}");
+                        if split {
+                            assert!(producer_at < passes[1], "{context}");
+                            if wait {
+                                assert_eq!(out[producer_at + 1], barriers(&[uav(0)]));
+                                assert!(producer_at + 1 < passes[1], "{context}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
