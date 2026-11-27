@@ -57,6 +57,17 @@ export VICTORY_LINUX_SYSCALLS="${VICTORY_LINUX_SYSCALLS-1}" VICTORY_LINUX_SCAN="
 # helyben tartja a 185 MB-os konstans-heapet (a kép ugyanaz), az 5 wide-szál a frissítéseket osztja szét;
 # a c2 buildhez képest 150 -> 120 ms/frame, betöltés 80-107 -> 43 s. Kikapcsolás: =0 / =2.
 export VICTORY_PORT_CONSTANTS="${VICTORY_PORT_CONSTANTS-1}" VICTORY_WIDE_THREADS="${VICTORY_WIDE_THREADS-5}"
+# Egységes memória Linuxon (2026-11-27): a libdrm minden userptr-importot AMDGPU_GEM_USERPTR_ANONONLY-val
+# kér, ezért a kernel a Wine memfd-szekcióit (a title fizikai lapjait) elutasítja, és a vkd3d csendben saját
+# memóriát ad a heapnek. A shim (scripts/linux/userptr-shim) ezt az egy jelzőt törli: a kártya a szekció
+# lapjait látja, minden aliasukkal együtt. VICTORY_LINUX_USERPTR_SHIM=1: be (kísérleti, alapból ki).
+if [[ ${VICTORY_LINUX_USERPTR_SHIM:-0} == 1 && -f $HERE/libvictory_userptr_shim.so ]]; then
+    export LD_PRELOAD="$HERE/libvictory_userptr_shim.so${LD_PRELOAD:+:$LD_PRELOAD}" VICTORY_USERPTR_SHIM_LOG=${VICTORY_USERPTR_SHIM_LOG:-1}
+    # A umu gamescope-munkamenetben (XDG_*_DESKTOP=gamescope, a beágyazott gamescope is beállítja) üresre
+    # állítja az LD_PRELOAD-ot (umu_run.py, "FIXME"); a headless bench-nek nem kell a munkamenet-jelzés.
+    [[ ${XDG_CURRENT_DESKTOP:-} == gamescope ]] && export XDG_CURRENT_DESKTOP=""
+    [[ ${XDG_SESSION_DESKTOP:-} == gamescope ]] && export XDG_SESSION_DESKTOP=""
+fi
 # Útvonalak (a fork victory.toml helyett): a régi ág adataitól külön.
 mkdir -p "$HERE/cache-port" "$HERE/data-port" "$HERE/logs"
 export VICTORY_GAME_DIR="${VICTORY_GAME_DIR:-$(to_win "$(dirname "$GAME_EXE_SAVED")")}"

@@ -832,7 +832,23 @@ pub(crate) fn view_is_shared(device: &ID3D12Device) -> bool {
                     fill(view, K64, 5);
                     open(device, From::Part(view as usize, K64)).and_then(|heap| {
                         let buffer = place(device, &heap, 0, K64 as u64)?;
-                        Ok(same(view, &rig.fetch(&buffer, 0, K64)?))
+                        let got = rig.fetch(&buffer, 0, K64)?;
+                        let shared = same(view, &got);
+                        if !shared {
+                            // What the card read instead: zeros (memory of its own), or what.
+                            let want = std::slice::from_raw_parts(view as *const u8, K64);
+                            let differ = got.iter().zip(want).filter(|(a, b)| a != b).count();
+                            let zeros = got.iter().filter(|b| **b == 0).count();
+                            tracing::info!(
+                                view = format_args!("{:#x}", view as usize),
+                                differ,
+                                zeros,
+                                got = ?&got[..8],
+                                want = ?&want[..8],
+                                "a host heap on a view of a section: what the card read"
+                            );
+                        }
+                        Ok(shared)
                     })
                 };
                 if !view.is_null() {
