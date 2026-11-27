@@ -2030,10 +2030,66 @@ fn known_holes() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_KNOWN_HOLES").is_none_or(|v| v != "0") && light())
 }
 
+/// Placeholder reservations the runtime made for the title (xmem tells,
+/// [`title_memory_placeholder`]), as blocks `first -> past the last`.
+/// Wine does not answer the question [`placeholder`] asks of Windows
+/// (`MemoryRegionInformationEx`): there no hole was ever known for one, every
+/// range with a hole was asked about block by block at every refresh (some
+/// 1,900 `VirtualQuery` a frame, ~30 µs each under Wine) and never took the
+/// light path (run 2026-11-27, `holes_are_known_until_the_runtime_tells`).
+static PLACEHOLDERS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+
+/// The runtime reserved `[at, at + len)` for the title as a placeholder: its
+/// holes can only be filled by a mapping the runtime tells of.
+pub fn title_memory_placeholder(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let (first, end) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    PLACEHOLDERS.write().unwrap_or_else(|e| e.into_inner()).insert(first, end);
+}
+
+/// Forgets the placeholder reservations in blocks `[first, end)` (the title
+/// let the memory go; the address may be anyone's next).
+fn placeholders_gone(first: usize, end: usize) {
+    let mut p = PLACEHOLDERS.write().unwrap_or_else(|e| e.into_inner());
+    let gone: Vec<usize> =
+        p.range(..end).rev().take_while(|&(_, &past)| past > first).map(|(&start, _)| start).collect();
+    for start in gone {
+        p.remove(&start);
+    }
+}
+
+/// Whether the runtime reserved `block` as part of a placeholder.
+fn in_placeholder_reservation(block: usize) -> bool {
+    PLACEHOLDERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..=block)
+        .next_back()
+        .is_some_and(|(_, &past)| past > block)
+}
+
 /// Whether `block` lies in a placeholder: a reservation in which pages come
 /// to be only by mapping a view (or an allocation) in its place, which an
-/// ordinary commit cannot do.
+/// ordinary commit cannot do. Of the runtime's own placeholders the answer
+/// comes from what it told ([`title_memory_placeholder`]) and whether the
+/// block is only reserved now (a view mapped there is no hole); others are
+/// asked of the system.
 fn placeholder(block: usize) -> bool {
+    if in_placeholder_reservation(block) {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
+        return n != 0 && info.State == MEM_RESERVE;
+    }
+    placeholder_asked(block)
+}
+
+/// [`placeholder`] asked of the system (Windows answers; Wine does not).
+fn placeholder_asked(block: usize) -> bool {
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -3657,6 +3713,16 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    {
+        let first = at / BLOCK;
+        // A whole release (`len` 0) of a placeholder: its extent is known.
+        let end = if len != 0 {
+            at.saturating_add(len).div_ceil(BLOCK)
+        } else {
+            PLACEHOLDERS.read().unwrap_or_else(|e| e.into_inner()).get(&first).copied().unwrap_or(first + 1)
+        };
+        placeholders_gone(first, end);
+    }
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
@@ -4082,6 +4148,8 @@ mod tests {
                     0
                 );
             }
+            // As the runtime tells of its placeholders (xmem).
+            super::title_memory_placeholder(p, blocks * BLOCK);
             p
         }
     }
@@ -5461,6 +5529,7 @@ mod many_askers_tests {
                 std::ptr::null_mut(),
                 0,
             ) as usize;
+            super::title_memory_placeholder(at, BLOCKS * PAGE);
             let section =
                 CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * PAGE) as u32, std::ptr::null());
             (at, section)
@@ -5550,6 +5619,7 @@ mod many_askers_tests {
             for block in 0..BLOCKS - 1 {
                 VirtualFree((at + block * PAGE) as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
             }
+            super::title_memory_placeholder(at, BLOCKS * PAGE);
             let section =
                 CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * PAGE) as u32, std::ptr::null());
             (at, section as usize)
