@@ -128,7 +128,7 @@ copies, watches, refreshes and copies back instead, and the port patches try to 
      heap memory of its own.
    - Without the flag the kernel takes memfd mappings, their aliases, and a mapping whose
      alias is read-only (tested natively).
-2. **`scripts/linux/userptr-shim`** (commit `8c39dad5`): an `LD_PRELOAD` library that clears
+2. **`scripts/linux/userptr-shim`** (commit `e79b9931`): an `LD_PRELOAD` library that clears
    only that flag.
    - It implements `drmCommandWriteRead` itself, because the drivers are opened
      `RTLD_LOCAL`.
