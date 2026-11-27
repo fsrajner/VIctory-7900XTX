@@ -2013,6 +2013,14 @@ impl ValueWait {
         met
     }
 
+    /// Without a host (other systems, where nothing runs the title's lists)
+    /// every wait is met.
+    #[cfg(not(windows))]
+    fn holds(&self) -> bool {
+        true
+    }
+
+    #[cfg(windows)]
     fn holds(&self) -> bool {
         let bytes = if self.wide { 8 } else { 4 };
         if self.address == 0 {
