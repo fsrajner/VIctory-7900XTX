@@ -374,7 +374,11 @@ pub fn use_translations(dir: PathBuf) {
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
-/// there is one.
+/// there is one. A number the file does not hold is told the same way, as one
+/// without a host pipeline (as an entry that cannot be read is): whoever
+/// counts what was told (`victory warm`, to name the pipeline its process
+/// ended at) then counts every number it asked for. Nothing is told when the
+/// shaders' file cannot be opened.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
@@ -405,8 +409,11 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         Some(bytes)
     };
     for n in which {
-        let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
+        let Some(entry) = entries.get(n) else {
+            each(*n, Some((0.0, false)));
+            continue;
+        };
         let began = std::time::Instant::now();
         let made = parse(entry, &mut read)
             .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
@@ -663,6 +670,33 @@ mod tests {
         assert_eq!(back.describe(), g.describe());
         assert!(GraphicsState::get(&bytes[..bytes.len() - 1]).is_none());
         assert!(GraphicsState::get(&bytes[..9]).is_none());
+    }
+
+    #[test]
+    fn a_number_the_file_does_not_hold_is_told_as_not_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // One pipeline (number 0) and no shaders: 0 is not asked for, so no
+        // host pipeline is made and the test needs no device.
+        let mut bytes = Vec::new();
+        bytes.extend(20u32.to_le_bytes());
+        bytes.extend([0u8; 20]);
+        std::fs::write(dir.join(PIPELINES), &bytes).unwrap();
+        std::fs::write(dir.join(SHADERS), []).unwrap();
+        let mut told = Vec::new();
+        make(dir, &[7, 1, 9999], |n, came| told.push((n, came)));
+        // Each number asked for is told before and after, in the order asked.
+        assert_eq!(
+            told,
+            [
+                (7, None),
+                (7, Some((0.0, false))),
+                (1, None),
+                (1, Some((0.0, false))),
+                (9999, None),
+                (9999, Some((0.0, false))),
+            ]
+        );
     }
 
     #[test]
