@@ -57,7 +57,14 @@ int drmCommandWriteRead(int fd, unsigned long index, void *data, unsigned long s
         ret = ioctl(fd, request, data);
     } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
     int result = ret ? -errno : 0;
+    static FILE *out;
+    if (userptr && every && !out) {
+        const char *f = getenv("VICTORY_USERPTR_SHIM_LOG_FILE");
+        out = f ? fopen(f, "a") : NULL;
+        if (!out) out = stderr;
+        setvbuf(out, NULL, _IOLBF, 0);
+    }
     if (userptr && every)
-        fprintf(stderr, "victory userptr shim: %#llx+%#llx -> %d\n", (unsigned long long)at, (unsigned long long)len, result);
+        fprintf(out, "victory userptr shim: %#llx+%#llx -> %d\n", (unsigned long long)at, (unsigned long long)len, result);
     return result;
 }

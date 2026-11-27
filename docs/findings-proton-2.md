@@ -112,3 +112,68 @@ writing after sending`).
 3. **Scheduling.** `renice` lost (above). `sched_ext` (`scx_lavd`) is still to try; it needs
    root.
 4. **Measure small switches with `VICTORY_AB`** in one run, not across runs.
+
+## Unified memory under Linux (late 2026-11-27)
+
+The console's GPU reads and writes the title's memory where it is. Under Wine the runtime
+copies, watches, refreshes and copies back instead, and the port patches try to undo that
+(`VICTORY_PORT_*`, `crate::inplace`). What was found:
+
+1. **Why host heaps on views read zeros under Wine.**
+   - libdrm's `amdgpu_create_bo_from_user_mem` always asks `DRM_AMDGPU_GEM_USERPTR` with
+     `AMDGPU_GEM_USERPTR_ANONONLY`.
+   - The kernel then refuses every mapping of a file (EPERM), and Wine keeps sections in
+     memfds.
+   - vkd3d-proton's `VK_EXT_external_memory_host` import fails, and vkd3d quietly gives the
+     heap memory of its own.
+   - Without the flag the kernel takes memfd mappings, their aliases, and a mapping whose
+     alias is read-only (tested natively).
+2. **`scripts/linux/userptr-shim`** (commit `8c39dad5`): an `LD_PRELOAD` library that clears
+   only that flag.
+   - It implements `drmCommandWriteRead` itself, because the drivers are opened
+     `RTLD_LOCAL`.
+   - `port-linux.sh` takes `VICTORY_LINUX_USERPTR_SHIM=1`. It also hides gamescope's
+     `XDG_*_DESKTOP` from umu, which empties `LD_PRELOAD` in a gamescope session (and
+     `bench.sh` runs a headless gamescope).
+   - With the shim, `view_is_shared()` says true and port 1 opens through a view of ours, as
+     on Windows (`VICTORY_PORT_HOME=0`).
+3. **Measured** (ab2, same scene):
+   - **Shim + `VICTORY_PORT_BUFFERS=1`**, with home kept for the 32-bit graphics memory:
+     - 98 regions, 236 MB, in place: the 185 MB constants region and 103 title buffers above
+       4 GiB;
+     - picture checked;
+     - **103 → 98 ms** a frame (3 of 4 pairs faster).
+   - **Shim + `VICTORY_PORT_HOME=0`**: 114 → 237 ms. The title's views of the constants
+     region stay guarded, and guards are dear under Wine (guard waits 54-66 → 106-312 ms a
+     frame). Home memory counts as private and gets the cheap write watch. Keep home.
+   - 3,827 title buffers are refused: "not one stretch of a section". Their 64 KiB pages are
+     scattered over the section, which is the bulk of the title's GPU memory.
+4. **The hidden cost: userptr buffers are checked again by the kernel at every submission.**
+   The `vkd3d_queue` threads' system time, in % of a core:
+
+   | Setting | System time |
+   |---|---|
+   | without port 1 | 2.1 % |
+   | port 1 home (185 MB userptr) | 26.1 % |
+   | shim + `PORT_BUFFERS` | 30.4 % |
+
+   That time is on the submitting path, and it is why port 1 removed its flight wait but
+   gave little.
+
+## Where this goes next (unified memory)
+
+- **Make the imported pages cheap per submission.** Ideas, in order:
+  - **(a)** `udmabuf`, a dma-buf over the title's memfd (`/dev/udmabuf` is open to the
+    user):
+    - dma-buf buffers are pinned and not revalidated per submission;
+    - aliases share the same pages;
+    - but vkd3d-proton cannot import a dma-buf, so this needs a vkd3d-proton side door or a
+      patch.
+  - **(b)** Find out why amdgpu revalidates each userptr at every CS, and whether RADV can
+    leave unchanged userptr BOs out of the per-submission list.
+  - **(c)** Fewer, larger imports (one per section).
+- **The scattered buffers.** Import the title's own address range: one userptr over many
+  64 KiB memfd views. HMM follows remaps by itself.
+  - It needs write tracking that does not make pages read-only, because a read-only page in
+    an imported range fails the submission: uffd-wp async, our `VICTORY_LINUX_VIEWS` (C2).
+  - Only worth it once (a) or (b) makes imports cheap.
