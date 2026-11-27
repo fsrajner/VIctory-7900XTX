@@ -27,7 +27,15 @@ fn words(text: &str) -> Vec<Word> {
         .collect()
 }
 
+/// `word` of the image at `base`; `None` if it cannot be read (always on
+/// other systems, where no title runs).
+#[cfg(not(windows))]
+fn read(_: usize, _: &Word) -> Option<u64> {
+    None
+}
+
 /// `word` of the image at `base`; `None` if it cannot be read.
+#[cfg(windows)]
 fn read(base: usize, word: &Word) -> Option<u64> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -85,6 +93,8 @@ mod tests {
     use super::*;
 
     #[test]
+
+    #[cfg(windows)]
     fn words_are_read_where_they_are_named() {
         let all = words("used=98d26d8:8, failed = 0x10:1,odd=3:3,none");
         assert_eq!(all.len(), 2);
