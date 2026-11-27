@@ -85,7 +85,8 @@ fn adapter_desc(device: &ID3D12Device) -> windows::core::Result<DXGI_ADAPTER_DES
     }
 }
 
-fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL> {
+/// The highest shader model the device runs, up to 6.6.
+pub fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL> {
     let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
         HighestShaderModel: D3D_SHADER_MODEL_6_6,
     };
