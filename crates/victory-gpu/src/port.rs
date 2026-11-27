@@ -138,7 +138,14 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         return None;
     }
     let host = crate::host::host()?;
-    if let Err(why) = section_view_coherent(&host.device) {
+    // Under Wine a heap opened on a section's view is known to get memory of
+    // its own (the card reads zeros), so this probe fails there every time;
+    // Wine's ways are checked where they are taken instead ([`open_region`]:
+    // `open_at_home` asks the card per stretch, a view needs
+    // `view_is_shared`). Probing here shut them out too.
+    if !crate::pipeline::on_wine()
+        && let Err(why) = section_view_coherent(&host.device)
+    {
         let n = STATS[5].fetch_add(1, Ordering::Relaxed) + 1;
         if n == 1 {
             tracing::warn!(
