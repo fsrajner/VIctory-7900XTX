@@ -44,6 +44,22 @@ impl FsrPreset {
         }
     }
 
+    pub(super) fn warn_ignored_overrides(self) {
+        for name in [
+            "VICTORY_OUTPUT",
+            "VICTORY_RENDER_SCALE",
+            "VICTORY_FFX_SCALE",
+            "VICTORY_UPSCALER",
+        ] {
+            if std::env::var_os(name).is_some() {
+                tracing::warn!(
+                    "{name} ignored: VICTORY_FSR_4K={} sets the output size, render scale and upscaler",
+                    self.name()
+                );
+            }
+        }
+    }
+
     // AMD SDK FFX_UPSCALE_QUALITY_MODE values and ratios.
     pub(super) fn mode(self) -> u8 {
         match self {
