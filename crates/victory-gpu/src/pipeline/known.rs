@@ -71,10 +71,11 @@ fn book() -> Option<&'static Recorder> {
         let mut shaders = HashSet::new();
         let ends = [
             walk_shaders(&dir, |_, hash, _, _| { let _ = shaders.insert(hash); }),
-            walk_pipelines(&dir, |_, size, entry| {
-                keys.extend(read_pipeline_key(size, entry)?);
-                Ok(())
-            }),
+            walk_pipelines(
+                &dir,
+                |_, size, entry| read_pipeline_key(size, entry),
+                |_, key| keys.extend(key),
+            ),
         ];
         for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
             let path = dir.join(file);
@@ -221,14 +222,22 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
 
 /// Visits the complete records in the file's initial length, returning the
 /// end of the last one. A caller can read only the key or skip the payload.
-fn walk_pipelines(
+fn walk_pipelines<T>(
     dir: &Path,
-    mut f: impl FnMut(usize, usize, &mut dyn Read) -> io::Result<()>,
+    read: impl FnMut(usize, usize, &mut dyn Read) -> io::Result<T>,
+    visit: impl FnMut(usize, T),
 ) -> u64 {
     let Ok(file) = std::fs::File::open(dir.join(PIPELINES)) else { return 0 };
     let Ok(meta) = file.metadata() else { return 0 };
-    let len = meta.len();
-    let mut file = BufReader::new(file);
+    scan_pipeline_records(BufReader::new(file), meta.len(), read, visit)
+}
+
+fn scan_pipeline_records<T>(
+    mut file: BufReader<std::fs::File>,
+    len: u64,
+    mut read: impl FnMut(usize, usize, &mut dyn Read) -> io::Result<T>,
+    mut visit: impl FnMut(usize, T),
+) -> u64 {
     let (mut at, mut n) = (0u64, 0);
     let mut head = [0u8; 4];
     while len - at >= 4 && file.read_exact(&mut head).is_ok() {
@@ -238,13 +247,19 @@ fn walk_pipelines(
             break;
         }
         let mut entry = (&mut file).take(payload);
-        if f(n, size, &mut entry).is_err() {
+        let Ok(value) = read(n, size, &mut entry) else {
             break;
-        }
+        };
         let unread = entry.limit();
-        if file.seek_relative(unread as i64).is_err() {
+        // An earlier length check cannot detect a later truncate, and seeking
+        // past EOF can succeed. Probe the tail before publishing this record.
+        if unread > 0
+            && (file.seek_relative((unread - 1) as i64).is_err()
+                || file.read_exact(&mut [0]).is_err())
+        {
             break;
         }
+        visit(n, value);
         (at, n) = (at + 4 + payload, n + 1);
     }
     at
@@ -262,21 +277,20 @@ fn read_pipeline_key(size: usize, entry: &mut dyn Read) -> io::Result<Option<[u8
 /// How many pipelines are known in `dir`.
 pub fn count(dir: &Path) -> usize {
     let mut n = 0;
-    walk_pipelines(dir, |_, _, _| {
-        n += 1;
-        Ok(())
-    });
+    walk_pipelines(dir, |_, _, _| Ok(()), |_, ()| n += 1);
     n
 }
 
 /// The key of each pipeline known in `dir`, as the early list has it.
 pub fn keys(dir: &Path) -> Vec<String> {
     let mut all = Vec::new();
-    walk_pipelines(dir, |_, size, entry| {
-        let key = read_pipeline_key(size, entry)?;
-        all.push(key.iter().flatten().map(|b| format!("{b:02x}")).collect());
-        Ok(())
-    });
+    walk_pipelines(
+        dir,
+        |_, size, entry| read_pipeline_key(size, entry),
+        |_, key| {
+            all.push(key.iter().flatten().map(|b| format!("{b:02x}")).collect());
+        },
+    );
     all
 }
 
@@ -367,14 +381,22 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, size, entry| {
-        if wanted.contains(&n) {
+    walk_pipelines(
+        dir,
+        |n, size, entry| {
+            if !wanted.contains(&n) {
+                return Ok(None);
+            }
             let mut bytes = vec![0; size];
             entry.read_exact(&mut bytes)?;
-            entries.insert(n, bytes);
-        }
-        Ok(())
-    });
+            Ok(Some(bytes))
+        },
+        |n, bytes| {
+            if let Some(bytes) = bytes {
+                entries.insert(n, bytes);
+            }
+        },
+    );
     let mut read = |hash: &[u8; 32]| {
         let &(_, at, len) = places.get(hash)?;
         let mut bytes = vec![0; len as usize];
@@ -655,7 +677,7 @@ mod tests {
         std::fs::write(dir.join(PIPELINES), &bytes[..bytes.len() - 5]).unwrap();
         assert_eq!(count(&dir), 2);
         assert_eq!(keys(&dir)[1], "01".repeat(16));
-        assert_eq!(walk_pipelines(&dir, |_, _, _| Ok(())), 48);
+        assert_eq!(walk_pipelines(&dir, |_, _, _| Ok(()), |_, ()| {}), 48);
         let mut shader = vec![5u8];
         shader.extend([9; 32]);
         shader.extend(4u32.to_le_bytes());
@@ -683,16 +705,52 @@ mod tests {
         drop(file);
 
         let mut wanted = Vec::new();
-        let scanned = walk_pipelines(dir.path(), |n, size, entry| {
-            if n == 2 {
-                assert_eq!(size, payloads[2].len());
-                entry.read_to_end(&mut wanted)?;
-            }
-            Ok(())
-        });
+        let scanned = walk_pipelines(
+            dir.path(),
+            |n, size, entry| {
+                if n == 2 {
+                    assert_eq!(size, payloads[2].len());
+                    let mut bytes = vec![0; size];
+                    entry.read_exact(&mut bytes)?;
+                    return Ok(Some(bytes));
+                }
+                Ok(None)
+            },
+            |_, bytes| {
+                if let Some(bytes) = bytes {
+                    wanted = bytes;
+                }
+            },
+        );
         assert_eq!(scanned, end);
         assert_eq!(wanted, payloads[2]);
         assert_eq!(keys(dir.path()), ["07".repeat(16), String::new(), "09".repeat(16)]);
+    }
+
+    #[test]
+    fn a_record_truncated_after_the_length_check_is_never_visited() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PIPELINES);
+        let mut file = std::fs::File::create(&path).unwrap();
+        for payload in [vec![1; 32], vec![2; 16384]] {
+            file.write_all(&(payload.len() as u32).to_le_bytes())
+                .unwrap();
+            file.write_all(&payload).unwrap();
+        }
+        let original_len = file.metadata().unwrap().len();
+        // Leave the second record's entire key intact.
+        file.set_len(36 + 4 + 16).unwrap();
+        drop(file);
+
+        let mut keys = Vec::new();
+        let end = scan_pipeline_records(
+            BufReader::new(std::fs::File::open(path).unwrap()),
+            original_len,
+            |_, size, entry| read_pipeline_key(size, entry),
+            |_, key| keys.extend(key),
+        );
+        assert_eq!(end, 36);
+        assert_eq!(keys, [[1; 16]]);
     }
 
     #[test]
