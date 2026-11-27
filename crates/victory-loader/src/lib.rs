@@ -27,6 +27,8 @@ mod console_insn;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
+#[cfg(windows)]
+mod reach;
 pub mod frame_rate;
 pub mod null_guard;
 pub mod prepare;
