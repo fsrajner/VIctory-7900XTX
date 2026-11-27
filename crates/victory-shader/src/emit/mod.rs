@@ -201,6 +201,59 @@ pub fn builder_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+/// Whether a loop that several blocks branch back to gets one latch they all
+/// go through, in a program that reads lanes (`bitcode`'s `single_latches`).
+/// The dxil-spirv of vkd3d-proton 2576c0b4 never comes back from such a
+/// program with the loops as the console has them: the thread making the
+/// pipeline runs out of stack whatever its size (41 compute programs of the
+/// title, its traced shadows among them), and 583 pixel programs come out as
+/// other SPIR-V than a mended dxil-spirv gives (`docs/linux-wine.md`).
+/// `VICTORY_SINGLE_LATCH`:
+/// - unset: on under Wine, off on Windows, whose drivers take the loops as
+///   they are (nothing was run there with it on, and AMD's hung on a latch
+///   of another kind: `bitcode`'s `write`).
+/// - a number: a set of [`latch`]'s bits; 1 compute programs, 2 the others,
+///   `0` none.
+///
+/// With the compute programs running under Wine the lamps' light is back;
+/// `0` is the picture as before. The heads that people other than the
+/// heroine lack in about every other run are not its doing: they are missing
+/// as often with `0`, where the dark hid them (`docs/linux-wine.md`).
+///
+/// Part of the translation: the shader cache keys on it (`victory-gpu`'s
+/// does, when it is not 0).
+pub fn single_latch() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_SINGLE_LATCH").ok();
+        parse_set(value.as_deref(), if on_wine() { latch::ALL } else { 0 }, latch::ALL)
+    })
+}
+
+/// The bits of [`single_latch`].
+pub mod latch {
+    /// Compute programs.
+    pub const COMPUTE: u32 = 1;
+    /// Programs of the other stages (those that read lanes are pixel programs).
+    pub const OTHERS: u32 = 2;
+    pub const ALL: u32 = 3;
+}
+
+/// Whether the host is Wine (its ntdll says which version).
+fn on_wine() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded; both names end in a zero.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -300,6 +353,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    out.extend_from_slice(&single_latch().to_le_bytes());
     out
 }
 
@@ -354,6 +408,21 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Table descriptors (root parameter, dword offset in the table) whose
+    /// buffer the shader reads or writes sixteen bits a channel
+    /// (`buffer_load_format_d16_*`, `buffer_store_format_d16_*`), in
+    /// order. On the console each channel's 16 bits move as they are
+    /// through a 16-bit float view and through a 16-bit integer one alike
+    /// (the title keeps half floats, and indices beside them, in
+    /// `R16G16B16A16_UINT` and `R16_UINT` buffers). The DXIL moves them as
+    /// unsigned integers, which an unsigned 16-bit view carries unchanged;
+    /// the host shows the shader a 16-bit float or signed buffer view at
+    /// these places as the unsigned format of the same layout.
+    /// shortcut: a view in a normalised 16-bit format, whose values the
+    /// console would convert to halves, is read as its integers; a
+    /// descriptor picked at run time keeps the float path (its slot, and so
+    /// its format, is known only then).
+    pub half_views: Vec<(u8, u32)>,
 }
 
 impl HostShader {
@@ -827,6 +896,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        half_views: l.half_views,
     };
     Ok((shader, wave_size))
 }
@@ -1697,6 +1767,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1709,6 +1780,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2318,6 +2390,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            half_views: l.half_views,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2453,6 +2526,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                half_views: l.half_views,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -2600,6 +2674,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                half_views: l.half_views,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3016,6 +3091,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

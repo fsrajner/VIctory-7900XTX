@@ -3286,11 +3286,48 @@ fn joins_asked() -> (usize, usize) {
     static MOST: OnceLock<(usize, usize)> = OnceLock::new();
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
     let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1)));
+    // Only in frames of the world, if asked for ([`join_from_draws`]).
+    if join_from_draws().is_some_and(|least| FRAME_DRAWS.load(Ordering::Relaxed) < least) {
+        return (1, lists);
+    }
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
         return (if on { 8 } else { 1 }, lists);
     }
     (parts, lists)
+}
+
+/// `VICTORY_JOIN_PARTS_DRAWS=<n>` (read here; unset: parts are joined whatever
+/// the frame is): parts are joined only after a frame that ran `n` draws or
+/// more.
+///
+/// A frame of the title's opening videos has a dozen draws and three
+/// submissions, two of them joined to the one before; joined, the videos show
+/// three new pictures and then the same three again, under Wine at least
+/// (docs/linux-wine.md, "The intro videos go forwards and back"; why is not
+/// known). `VICTORY_JOIN_PARTS=1` puts that right and costs the world's
+/// frames, which are each a new picture joined, what the joining gains
+/// there: 6 ms of the submitting thread's 30 a frame with every title
+/// buffer's copy in the card's memory (runs 61 and 64). With this the videos'
+/// and the menus' frames go part by part and the world's joined.
+fn join_from_draws() -> Option<u64> {
+    static LEAST: OnceLock<Option<u64>> = OnceLock::new();
+    *LEAST.get_or_init(|| std::env::var("VICTORY_JOIN_PARTS_DRAWS").ok().and_then(|v| v.trim().parse::<u64>().ok()))
+}
+
+/// The draws the frame presented last ran on the host ([`frame_drew`]); none
+/// until a frame was presented.
+static FRAME_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A frame is presented; `total` is `crate::draw::drawn` now. (The draws of a
+/// frame are counted as its lists are translated, which may run on into the
+/// frame after: near enough to tell a frame of the world from a video's.)
+pub(crate) fn frame_drew(total: u64) {
+    static BEFORE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let before = BEFORE.swap(total, Ordering::Relaxed);
+    let drew = total.saturating_sub(before);
+    FRAME_DRAWS.store(drew, Ordering::Relaxed);
+    crate::frame::frame_drew(drew);
 }
 
 /// Whether the part `next` can be prepared together with `ahead`, which goes
@@ -3754,6 +3791,7 @@ impl RelayBack {
         land::spent(land::stat::BACK, merging);
         for ((_, from, to), written) in self.work.iter().zip(written) {
             COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
+            crate::wc::back(*from, written);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written as usize);
             let _ = (from, to);
@@ -4129,6 +4167,7 @@ fn hand_back(back: &[Declared]) {
         for ((shadow, from, to), found) in work.iter().zip(found) {
             let written = shadow.copy_back_with(*from, to - from, Some(found));
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+            crate::wc::back(*from, written as u64);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written);
         }
@@ -4161,6 +4200,7 @@ fn hand_back(back: &[Declared]) {
         for (from, to) in spans {
             let written = shadow.copy_back(from, to - from);
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+            crate::wc::back(from, written as u64);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(from, to - from, written);
         }
@@ -5051,7 +5091,9 @@ impl Host {
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run, and the next waits
                     // for this call.
-                    put.fetch_add(unsafe { run[0].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
+                    let landed = unsafe { run[0].0.land_card(&addressed, after, &mut notes) };
+                    crate::wc::back(run[0].0.span().0 as usize + run[0].1, landed);
+                    put.fetch_add(landed, Ordering::Relaxed);
                 }
                 notes.flush();
                 land::spent(land::stat::CARD_ALL, working);
@@ -5070,6 +5112,7 @@ impl Host {
                 let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
                 let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
                 shadow.walls_merged(gpu.len(), merged);
+                crate::wc::back(shadow.span().0 as usize + *lo, merged as u64);
                 written += merged as u64;
             }
         }
@@ -5364,6 +5407,7 @@ impl Host {
         for (r, written) in plan.ranges.iter().zip(written) {
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             let (from, to) = r.declared;
+            crate::wc::back(from, written as u64);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(from, to - from, written);
             let _ = (from, to);
@@ -5928,7 +5972,18 @@ impl Host {
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
-        let picked = crate::picked::declare(runs);
+        let mut picked = crate::picked::declare(runs);
+        // Into write-combined title memory: the card keeps it
+        // (`VICTORY_WC_NO_BACK`), as with `HostList::defer_gpu_write`.
+        if crate::wc::no_back() {
+            picked.written.retain(|(shadow, at, len)| {
+                let keep = !crate::wc::skip_back(*at, *len, shadow.carded(), shadow.watched_known());
+                if !keep {
+                    shadow.card_owns(*at, *len);
+                }
+                keep
+            });
+        }
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }
@@ -7281,6 +7336,12 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        // Into write-combined title memory: the card keeps it, nothing is
+        // declared (`VICTORY_WC_NO_BACK`).
+        if crate::wc::skip_back(address, len, shadow.carded(), shadow.watched_known()) {
+            shadow.card_owns(address, len);
+            return;
+        }
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
@@ -7702,6 +7763,7 @@ impl HostList {
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
+                        crate::wc::up(src, len as u64);
                         continue;
                     }
                     let started = std::time::Instant::now();
@@ -7788,6 +7850,15 @@ impl HostList {
             };
             us += started.elapsed();
             bytes += copied as u64;
+            if crate::wc::on() {
+                let at = match step {
+                    &Step::Copy(dst, ..) => dst,
+                    &Step::Fill(_, src, ..) => src,
+                    Step::Placed(p) => p.src,
+                    _ => 0,
+                };
+                crate::wc::up(at, copied as u64);
+            }
         }
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
@@ -8486,6 +8557,7 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
+        crate::wc::up(from, copied as u64);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
@@ -8847,6 +8919,7 @@ impl Batch {
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    let _census = crate::census::tag();
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -8978,6 +9051,7 @@ fn zero(to: *mut u8, n: usize) {
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+    let _census = crate::census::tag();
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
@@ -9391,6 +9465,8 @@ impl Meter {
             let [back_ms, back_mb] = [0, 1].map(|i| {
                 COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
             });
+            let wc_sample = crate::wc::take(frames);
+            crate::census::arm();
             let dropped = crate::draw::take_dropped() as f64 / frames;
             let indirect = crate::list::take_indirect() as f64 / frames;
             let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -9567,6 +9643,8 @@ impl Meter {
                         per_frame(6) / 1e3
                     );
                 }
+                crate::wc::log(wc_sample);
+                crate::census::log();
                 tracing::info!(
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                      {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
