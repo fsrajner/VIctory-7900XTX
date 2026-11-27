@@ -494,6 +494,98 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
 /// Loads a capture and runs it: the whole of `victory replay`. The reports,
 /// with what each is of.
 pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>> {
+    let out = replay_inner(folder, options);
+    if out.is_err() {
+        // What the system's breadcrumbs say of a lost device (`--breadcrumbs`).
+        if let Some(text) = lost_device_report() {
+            eprintln!("{text}");
+            tracing::error!("{text}");
+        }
+    }
+    out
+}
+
+/// The device a replay made, for [`lost_device_report`].
+static DEVICE: std::sync::Mutex<Option<ID3D12Device>> = std::sync::Mutex::new(None);
+
+/// With `--breadcrumbs`, after the device was lost: why, the page fault's
+/// address if there was one, and each list's progress with the command it
+/// stopped at (the replay names its lists `replay list <n>`).
+fn lost_device_report() -> Option<String> {
+    let device = DEVICE.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    // SAFETY: plain queries of the system's record of the loss.
+    unsafe {
+        let reason = device.GetDeviceRemovedReason();
+        let mut text = format!("replay: device lost ({reason:?})");
+        let dred: ID3D12DeviceRemovedExtendedData = device.cast().ok()?;
+        match dred.GetPageFaultAllocationOutput() {
+            Ok(fault) if fault.PageFaultVA != 0 => {
+                text.push_str(&format!("; page fault at {:#x}", fault.PageFaultVA));
+                for (what, head) in [
+                    ("there", fault.pHeadExistingAllocationNode),
+                    ("freed there", fault.pHeadRecentFreedAllocationNode),
+                ] {
+                    let mut node = head;
+                    let mut n = 0;
+                    while let Some(a) = node.as_ref()
+                        && n < 6
+                    {
+                        let name = if a.ObjectNameW.is_null() {
+                            "unnamed".to_owned()
+                        } else {
+                            a.ObjectNameW.to_string().unwrap_or_default()
+                        };
+                        text.push_str(&format!("
+  {what}: {name} (type {})", a.AllocationType.0));
+                        node = a.pNext;
+                        n += 1;
+                    }
+                }
+            }
+            Ok(_) => text.push_str("; no page fault"),
+            Err(e) => text.push_str(&format!("; no page-fault record ({e})")),
+        }
+        let crumbs = match dred.GetAutoBreadcrumbsOutput() {
+            Ok(c) => c,
+            Err(e) => {
+                text.push_str(&format!("; no breadcrumbs ({e})"));
+                return Some(text);
+            }
+        };
+        let mut node = crumbs.pHeadAutoBreadcrumbNode;
+        let mut shown = 0;
+        while let Some(n) = node.as_ref() {
+            let done = n.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+            if done < n.BreadcrumbCount && shown < 8 {
+                shown += 1;
+                let name = if n.pCommandListDebugNameW.is_null() {
+                    "unnamed".to_owned()
+                } else {
+                    n.pCommandListDebugNameW.to_string().unwrap_or_default()
+                };
+                let history = if n.pCommandHistory.is_null() {
+                    &[][..]
+                } else {
+                    std::slice::from_raw_parts(n.pCommandHistory, n.BreadcrumbCount as usize)
+                };
+                let op = |i: u32| history.get(i as usize).map_or(-1, |o| o.0);
+                text.push_str(&format!(
+                    "\n  {name}: {done} of {} commands done; the first not done is #{done} (op {}), the one before op {}",
+                    n.BreadcrumbCount,
+                    op(done),
+                    if done > 0 { op(done - 1) } else { -1 },
+                ));
+            }
+            node = n.pNext;
+        }
+        if shown == 0 {
+            text.push_str("; every list's breadcrumbs say done");
+        }
+        Some(text)
+    }
+}
+
+fn replay_inner(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>> {
     let mut player = Player::load(folder, options)?;
     let mut out = Vec::new();
     if options.compare && (options.edited() || options.shaders_b.is_some()) {
@@ -788,8 +880,13 @@ impl Player {
                 _ => gpu::to_props(p),
             }
         };
-        // Flags a replay has no use for: sharing, display, not zeroed.
-        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x1000;
+        // Flags a replay has no use for: sharing, display, not resident, not
+        // zeroed. The runtime makes memory not resident and then resident
+        // itself (`host::not_resident`, VICTORY_WAIT_RESIDENT, on since
+        // 2026-11-25); a replay makes none resident, so memory made so was
+        // never mapped, and the first copy of a capture's contents into it
+        // page-faulted and hung the card.
+        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x800 | 0x1000;
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
@@ -890,6 +987,16 @@ impl Player {
             };
             match (result, made) {
                 (Ok(()), Some(res)) => {
+                    // Named for the lost-device report's page fault.
+                    let place = match &r.place {
+                        Place::Placed { heap, offset } => format!("placed in heap {heap} at {offset:#x}"),
+                        Place::Committed { flags, .. } => format!("committed, heap flags {flags:#x}"),
+                        Place::BackBuffer {} => "back buffer".to_owned(),
+                    };
+                    // SAFETY: a live resource.
+                    let _ = unsafe {
+                        res.SetName(&windows::core::HSTRING::from(format!("replay resource {} {:?} {place}", r.id, r.desc)))
+                    };
                     // SAFETY: a live resource.
                     let va = if is_buffer {
                         unsafe { res.GetGPUVirtualAddress() }
@@ -2427,12 +2534,16 @@ impl Player {
             let allocator: ID3D12CommandAllocator = self
                 .device
                 .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list = self.device.CreateCommandList(
+            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
                 0,
                 D3D12_COMMAND_LIST_TYPE_DIRECT,
                 &allocator,
                 None,
             )?;
+            // In the order made: the lost-device report names the list.
+            static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = list.SetName(&windows::core::HSTRING::from(format!("replay list {n}")));
             Ok((allocator, list))
         }
     }
@@ -3524,6 +3635,7 @@ fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12D
             None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
         }
         let device = device.context("no device")?;
+        *DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(device.clone());
         let info = device.cast::<ID3D12InfoQueue>().ok();
         Ok((device, info))
     }
