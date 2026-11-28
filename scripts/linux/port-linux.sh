@@ -57,6 +57,10 @@ export VICTORY_LINUX_SYSCALLS="${VICTORY_LINUX_SYSCALLS-1}" VICTORY_LINUX_SCAN="
 # helyben tartja a 185 MB-os konstans-heapet (a kép ugyanaz), az 5 wide-szál a frissítéseket osztja szét;
 # a c2 buildhez képest 150 -> 120 ms/frame, betöltés 80-107 -> 43 s. Kikapcsolás: =0 / =2.
 export VICTORY_PORT_CONSTANTS="${VICTORY_PORT_CONSTANTS-1}" VICTORY_WIDE_THREADS="${VICTORY_WIDE_THREADS-5}"
+# 2026-11-28: a 32 bites grafikus memória (185 MB) maga a kártya heapje a rendszermemóriában (GTT), a játék
+# címére leképezve: nincs userptr, a kernel nem járja be beküldésenként (vkd3d_queue sys 26 -> 2 %);
+# ab2 4 pár: 119 -> 110 ms/frame, a kép rendben. Kikapcsolás: VICTORY_LINUX_GTT_HOME=0.
+export VICTORY_LINUX_GTT_HOME="${VICTORY_LINUX_GTT_HOME-1}"
 # Egységes memória Linuxon (2026-11-27): a libdrm minden userptr-importot AMDGPU_GEM_USERPTR_ANONONLY-val
 # kér, ezért a kernel a Wine memfd-szekcióit (a title fizikai lapjait) elutasítja, és a vkd3d csendben saját
 # memóriát ad a heapnek. A shim (scripts/linux/userptr-shim) ezt az egy jelzőt törli: a kártya a szekció
