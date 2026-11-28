@@ -90,7 +90,9 @@ fi
 # (építés: VIctory/scripts/linux/hwbvh/build.sh). ab2 3 pár: 95 -> 58 ms/frame, a kép tiszta.
 # Ha mind megvan, alapból ez indul; kikapcsolás: VICTORY_HW_BVH=0.
 mesa_icd="$(dirname "$HERE")/mesa-victory/share/vulkan/icd.d/radeon_icd.x86_64.json"
-if [[ ${VICTORY_HW_BVH-1} == 1 && -f $HERE/hwbvh/d3d12core.dll && -f $HERE/hwbvh/victory.exe && -f $mesa_icd ]]; then
+# (Csak a hwbvh/victory.exe-vel: a gyári vkd3d-proton nem ismeri az utasítást.)
+if [[ ${VICTORY_HW_BVH-1} == 1 && -f $HERE/hwbvh/d3d12core.dll && -f $HERE/hwbvh/victory.exe && -f $mesa_icd ]] \
+    && [[ -z ${VICTORY_EXE:-} || ${VICTORY_EXE} == "$HERE/hwbvh/victory.exe" ]]; then
     export VICTORY_HW_BVH=1 VICTORY_HW_BVH_WINE=1 VK_DRIVER_FILES="${VK_DRIVER_FILES:-$mesa_icd}"
     export VICTORY_EXE="${VICTORY_EXE:-$HERE/hwbvh/victory.exe}"
 fi
