@@ -16,6 +16,12 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    // Source text of the Linux tools under scripts/linux (owner's decision, 2026-11-28): Python
+    // helpers that read logs and profiles, small C programs we wrote (an LD_PRELOAD shim, a
+    // perf_event_open sampler) and our patches for Mesa and dxil-spirv. Text we wrote, not data
+    // from the game; every content check below (binary bytes, known formats, long encoded runs,
+    // size) applies to them as to every other file.
+    "py", "c", "patch",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
