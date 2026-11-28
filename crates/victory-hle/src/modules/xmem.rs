@@ -673,6 +673,18 @@ fn whole_home(first: usize, bytes: usize) -> bool {
         }
         at = (info.BaseAddress as usize).saturating_add(info.RegionSize).max(at + PAGE);
     }
+    // `VICTORY_LINUX_GTT_HOME=1`: the stretch is the card's own heap in the PC's
+    // memory, mapped here a second time (one memory for the title and the card,
+    // as on the console), not memory the card's driver takes by address and
+    // walks again at every submission (`victory_gpu::title_memory_gtt`).
+    if let Some(cpu) = victory_gpu::title_memory_gtt(bytes) {
+        if wine_map::own_shared(first, bytes, cpu) {
+            victory_gpu::title_memory_gtt_at(cpu, first);
+            return true;
+        }
+        victory_gpu::title_memory_gtt_drop(cpu);
+        tracing::warn!(at = format_args!("{first:#x}"), bytes, "the card's heap could not be shown at the title's place: memory of the process's own instead");
+    }
     wine_map::own(first, bytes)
 }
 

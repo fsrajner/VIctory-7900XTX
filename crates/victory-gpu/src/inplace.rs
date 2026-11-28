@@ -276,11 +276,125 @@ fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
 /// opened heap, which shaders may read and write, in the common state.
 pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size: u64) -> windows::core::Result<ID3D12Resource> {
     let mut placed: Option<ID3D12Resource> = None;
-    // The heap is cross-adapter shared, so the buffer must say so too.
-    let flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    // An opened heap is cross-adapter shared, so the buffer must say so too;
+    // one of ours ([`title_memory_gtt`]) is not.
+    // SAFETY: a plain query of a live heap.
+    let cross = unsafe { heap.GetDesc() }.Flags.contains(D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER);
+    let flags = if cross {
+        D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+    } else {
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+    };
     // SAFETY: plain creation in a live heap.
     unsafe { device.CreatePlacedResource(heap, offset, &buffer_desc(size, flags), D3D12_RESOURCE_STATE_COMMON, None, &mut placed)? };
     placed.ok_or_else(windows::core::Error::empty)
+}
+
+// Title memory that is the card's own heap (`VICTORY_LINUX_GTT_HOME=1`).
+//
+// A heap opened on the title's memory is memory the card's driver takes by
+// address (amdgpu userptr): the kernel walks all of its pages again at every
+// submission that lists it, about 0.9 ms for the 185 MB of the title's 32-bit
+// graphics memory, some 30 times a frame (`vkd3d_queue` 26 % of a core in the
+// kernel; docs/findings-proton-2.md). Here it goes the other way: the card's
+// heap in the PC's memory, written back (the CPU caches it, the card snoops),
+// is made first and `victory-hle`'s `xmem` maps its pages at the title's
+// address (Linux: the driver's file mapped a second time). The title and the
+// card then have one memory, as on the console, and nothing is walked.
+
+struct Gtt {
+    /// Where the CPU mapping the host made is; where the title has it (0: not
+    /// yet), and its bytes.
+    cpu: usize,
+    title: usize,
+    len: usize,
+    heap: ID3D12Heap,
+    /// The buffer the host mapped for the CPU through; kept with the mapping.
+    _buffer: ID3D12Resource,
+}
+
+// SAFETY: D3D12 heaps and resources are free-threaded.
+unsafe impl Send for Gtt {}
+
+static GTT: std::sync::Mutex<Vec<Gtt>> = std::sync::Mutex::new(Vec::new());
+
+/// `VICTORY_LINUX_GTT_HOME=1`, under Wine: read here, once.
+fn gtt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::pipeline::on_wine() && std::env::var("VICTORY_LINUX_GTT_HOME").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Under Wine with `VICTORY_LINUX_GTT_HOME=1`: a heap of the card's of `len`
+/// bytes in the PC's memory, written back, mapped for the CPU; the address of
+/// that mapping, for the caller to show the same pages at the title's place
+/// ([`title_memory_gtt_at`]). None: off, no device yet, or the host refused.
+pub fn title_memory_gtt(len: usize) -> Option<usize> {
+    if !gtt_on() || len == 0 || len % K64 != 0 {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: len as u64,
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        },
+        Alignment: K64 as u64,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let made = (|| -> windows::core::Result<(ID3D12Heap, ID3D12Resource, usize)> {
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation on a live device.
+        unsafe { host.device.CreateHeap(&desc, &mut heap)? };
+        let heap = heap.ok_or_else(windows::core::Error::empty)?;
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a buffer over all of the heap just made.
+        unsafe { host.device.CreatePlacedResource(&heap, 0, &buffer_desc(len as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)? };
+        let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
+        let mut at: *mut c_void = std::ptr::null_mut();
+        // SAFETY: mapped for good (the heap outlives the title's use of it);
+        // nothing read here.
+        unsafe { buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut at))? };
+        Ok((heap, buffer, at as usize))
+    })();
+    match made {
+        Ok((heap, buffer, cpu)) if cpu != 0 => {
+            GTT.lock().unwrap_or_else(|e| e.into_inner()).push(Gtt { cpu, title: 0, len, heap, _buffer: buffer });
+            Some(cpu)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(error = %e, len, "no heap of the card's in the PC's memory for title memory (VICTORY_LINUX_GTT_HOME)");
+            None
+        }
+    }
+}
+
+/// The caller showed the heap mapped at `cpu` at the title's `title`.
+pub fn title_memory_gtt_at(cpu: usize, title: usize) {
+    if let Some(g) = GTT.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|g| g.cpu == cpu) {
+        g.title = title;
+    }
+}
+
+/// The caller could not show the heap mapped at `cpu`: let it go.
+pub fn title_memory_gtt_drop(cpu: usize) {
+    GTT.lock().unwrap_or_else(|e| e.into_inner()).retain(|g| g.cpu != cpu);
+}
+
+/// The heap that is the title's memory `[at, at + len)`, and the title address
+/// of its first byte.
+pub(crate) fn gtt_region(at: usize, len: usize) -> Option<(usize, usize, ID3D12Heap)> {
+    if !gtt_on() {
+        return None;
+    }
+    GTT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|g| g.title != 0 && g.title <= at && at + len <= g.title + g.len)
+        .map(|g| (g.title, g.len, g.heap.clone()))
 }
 
 // The title's views of its physical pages, as the runtime maps them: the

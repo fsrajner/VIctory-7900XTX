@@ -45,6 +45,7 @@ use windows_sys::Win32::System::Memory::{
 
 type Mmap = unsafe extern "sysv64" fn(*mut c_void, usize, i32, i32, i32, i64) -> *mut c_void;
 type Close = unsafe extern "sysv64" fn(i32) -> i32;
+type Munmap = unsafe extern "sysv64" fn(*mut c_void, usize) -> i32;
 type HandleToFd = unsafe extern "C" fn(HANDLE, u32, *mut i32, *mut u32) -> i32;
 
 const PROT_READ: i32 = 1;
@@ -58,6 +59,7 @@ const MAP_NORESERVE: i32 = 0x4000;
 struct Direct {
     mmap: Mmap,
     close: Close,
+    munmap: Munmap,
     handle_to_fd: HandleToFd,
 }
 
@@ -122,6 +124,11 @@ fn host_folder(path: &str) -> Vec<String> {
 /// tells a Windows program its host process. A file of our own is mapped,
 /// and the process that has it in its map is this one.
 fn own_maps() -> Result<String, &'static str> {
+    own_pid_maps().map(|(_, maps)| maps)
+}
+
+/// [`own_maps`], with this process's id on the host.
+fn own_pid_maps() -> Result<(String, String), &'static str> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Memory::FILE_MAP_READ;
     let nanos = std::time::SystemTime::now()
@@ -164,7 +171,7 @@ fn own_maps() -> Result<String, &'static str> {
                 .ok()
                 .map(|m| String::from_utf8_lossy(&m).into_owned())
         };
-        let ours = |pid: &String| maps_of(pid).filter(|maps| maps.contains(&name));
+        let ours = |pid: &String| maps_of(pid).filter(|maps| maps.contains(&name)).map(|maps| (pid.clone(), maps));
         // Those that run our program first; then any.
         let named = |pid: &&String| {
             host_file(&format!("/proc/{pid}/cmdline"))
@@ -299,15 +306,16 @@ fn find() -> Result<Direct, &'static str> {
     }
     let file = host_file(path).map_err(|_| "the C library's file cannot be read")?;
     let values =
-        symbols(&file, &["mmap", "close"]).ok_or("the C library's symbols were not found")?;
+        symbols(&file, &["mmap", "close", "munmap"]).ok_or("the C library's symbols were not found")?;
     let at = |value: usize| {
         let at = base + value;
         all.iter()
             .any(|m| m.2 && (m.0..m.1).contains(&at))
             .then_some(at)
     };
-    let (mmap, close) = at(values[0])
+    let ((mmap, close), munmap) = at(values[0])
         .zip(at(values[1]))
+        .zip(at(values[2]))
         .ok_or("the C library's functions are not where its file says")?;
     // SAFETY: the addresses of the C library's `mmap` and `close`, in its executable mappings,
     // called as the host's calling convention has them; and ntdll's export, of this signature.
@@ -315,6 +323,7 @@ fn find() -> Result<Direct, &'static str> {
         Ok(Direct {
             mmap: std::mem::transmute::<usize, Mmap>(mmap),
             close: std::mem::transmute::<usize, Close>(close),
+            munmap: std::mem::transmute::<usize, Munmap>(munmap),
             handle_to_fd: std::mem::transmute::<unsafe extern "system" fn() -> isize, HandleToFd>(
                 handle_to_fd,
             ),
@@ -457,6 +466,71 @@ pub(crate) fn own(base: usize, len: usize) -> bool {
             VirtualFree(base as *mut c_void, len, MEM_DECOMMIT);
             return false;
         }
+    }
+    true
+}
+
+/// Makes `[base, base + len)`, a stretch of a reservation of [`Spaces`] that
+/// shows nothing, show the pages of the card's heap the host mapped for the CPU
+/// at `cpu` (`victory_gpu::title_memory_gtt`): the same mapping of the graphics
+/// driver's file, at the same place in it, a second time, here; then the host's
+/// books, as [`own`] does. False, with the range untouched, if any of it fails.
+///
+/// The host gives the driver's descriptor and the place in its file to nobody,
+/// so both are read from the host's books of this process: the place from its
+/// memory map, the descriptor from those of its open files that are the
+/// graphics driver's, the one that maps that place (a trial away from `base`
+/// first: a mapping over `base` that fails can leave it unmapped).
+pub(crate) fn own_shared(base: usize, len: usize, cpu: usize) -> bool {
+    let Some(direct) = DIRECT.as_ref() else {
+        return false;
+    };
+    let Ok((pid, maps)) = own_pid_maps() else {
+        return false;
+    };
+    // The driver's file and the place in it that `cpu` shows.
+    let Some(place) = maps.lines().filter_map(mapping).find_map(|(lo, hi, _, offset, path)| {
+        ((lo..hi).contains(&cpu) && cpu + len <= hi && path.starts_with("/dev/dri/")).then_some(offset + (cpu - lo))
+    }) else {
+        tracing::warn!(cpu = format_args!("{cpu:#x}"), len, "the card's heap is not one mapping of the graphics driver's file");
+        return false;
+    };
+    let drivers: Vec<i32> = host_folder(&format!("/proc/{pid}/fdinfo"))
+        .into_iter()
+        .filter_map(|n| n.parse::<i32>().ok())
+        .filter(|n| host_file(&format!("/proc/{pid}/fdinfo/{n}")).is_ok_and(|info| String::from_utf8_lossy(&info).contains("drm-driver:")))
+        .collect();
+    // SAFETY: trial mappings at addresses the host picks, let go at once; then
+    // over a range of a reservation of the title's that shows nothing (the
+    // caller looked), with a descriptor that just mapped that place.
+    unsafe {
+        let fd = drivers.iter().copied().find(|&fd| {
+            let at = (direct.mmap)(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, place as i64);
+            let ok = at as isize != -1 && !at.is_null();
+            if ok {
+                (direct.munmap)(at, len);
+            }
+            ok
+        });
+        let Some(fd) = fd else {
+            tracing::warn!(place = format_args!("{place:#x}"), descriptors = ?drivers, "no descriptor of the graphics driver's maps the card's heap");
+            return false;
+        };
+        let at = (direct.mmap)(base as *mut c_void, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, place as i64);
+        if at as usize != base {
+            return false;
+        }
+        if VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE).is_null() {
+            VirtualFree(base as *mut c_void, len, MEM_DECOMMIT);
+            return false;
+        }
+        tracing::info!(
+            at = format_args!("{base:#x}"),
+            len,
+            fd,
+            place = format_args!("{place:#x}"),
+            "title memory shown as the card's own heap in the PC's memory (VICTORY_LINUX_GTT_HOME): one memory for both"
+        );
     }
     true
 }

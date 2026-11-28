@@ -236,6 +236,16 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
         return Err((3, format!("the stretch {first:#x}+{bytes:#x} does not hold it")));
     }
     if crate::pipeline::on_wine() {
+        // The title's memory is the card's own heap there
+        // (`VICTORY_LINUX_GTT_HOME`): nothing to open, nothing to check.
+        if let Some((title, len, heap)) = crate::inplace::gtt_region(first as usize, bytes as usize) {
+            tracing::info!(
+                start = format_args!("{title:#x}"),
+                len,
+                "renderer port 1: a stretch of the title's graphics memory that is the card's own heap (VICTORY_LINUX_GTT_HOME)"
+            );
+            return Ok(Region { start: title as u64, end: (title + len) as u64, heap });
+        }
         // Under Wine the host opens a heap on a view with memory of its own
         // and says nothing: the card read zeros there, every frame black
         // (`crate::inplace::title_memory_home`, `docs/linux-wine.md`). The
