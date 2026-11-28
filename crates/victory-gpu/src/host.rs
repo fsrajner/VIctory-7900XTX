@@ -1101,6 +1101,15 @@ fn create() -> windows::core::Result<Host> {
                     );
                     Some(guard)
                 }
+                // Under Wine there is no AMD driver to ask: with
+                // `VICTORY_HW_BVH_WINE=1` the intrinsic goes to vkd3d-proton's
+                // dxil-spirv built for it (VICTORY.amd_bvh) and a Mesa built
+                // for it, which lower it to image_bvh64_intersect_ray.
+                None if crate::pipeline::on_wine() && std::env::var("VICTORY_HW_BVH_WINE").is_ok_and(|v| v.trim() == "1") => {
+                    victory_shader::emit::set_host_hw_bvh(0x22);
+                    tracing::info!("AMD hardware BVH ray-node intersection taken as there under Wine (VICTORY_HW_BVH_WINE=1): needs the vkd3d-proton and Mesa built for it");
+                    None
+                }
                 None => {
                     tracing::warn!(
                         "VICTORY_HW_BVH=1 requested, but AMD IntersectBvhNode extension is unavailable on this adapter; using software BVH"

@@ -1,0 +1,66 @@
+diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
+index fbb8d69..585a39d 100644
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -1001,6 +1001,8 @@ vtn_handle_extension(struct vtn_builder *b, SpvOp opcode,
+       } else if ((strcmp(ext, "SPV_AMD_shader_explicit_vertex_parameter") == 0)
+                 && (b->options && b->options->amd_shader_explicit_vertex_parameter)) {
+          val->ext_handler = vtn_handle_amd_shader_explicit_vertex_parameter_instruction;
++      } else if (strcmp(ext, "VICTORY.amd_bvh") == 0) {
++         val->ext_handler = vtn_handle_victory_amd_bvh_instruction;
+       } else if (strcmp(ext, "OpenCL.std") == 0) {
+          val->ext_handler = vtn_handle_opencl_instruction;
+       } else if ((strcmp(ext, "NonSemantic.DebugBreak") == 0)
+diff --git a/src/compiler/spirv/vtn_amd.c b/src/compiler/spirv/vtn_amd.c
+index 3adfaf8..3bb3b7f 100644
+--- a/src/compiler/spirv/vtn_amd.c
++++ b/src/compiler/spirv/vtn_amd.c
+@@ -215,3 +215,34 @@ vtn_handle_amd_shader_explicit_vertex_parameter_instruction(struct vtn_builder *
+ 
+    return true;
+ }
++
++/* VICTORY.amd_bvh (VIctory's Linux build: the console title's software BVH walkers use the
++ * card's ray-node test). Instruction 1, IntersectBvhNode: node (uvec2, RDNA 2 node pointer:
++ * address >> 3 | node type), tmax, origin, dir, inverse dir, flags (constant: 1 box sort,
++ * 2 return barycentrics) -> uvec4, as image_bvh64_intersect_ray returns it. The descriptor
++ * covers all memory from address 0 (64-bit node pointers) and leaves the GFX11+ pointer
++ * flags off: the console's nodes and pointers are RDNA 2's. */
++bool
++vtn_handle_victory_amd_bvh_instruction(struct vtn_builder *b, SpvOp ext_opcode,
++                                       const uint32_t *w, unsigned count)
++{
++   nir_builder *nb = &b->nb;
++   vtn_fail_if(ext_opcode != 1 || count != 11, "VICTORY.amd_bvh: unknown instruction %u", ext_opcode);
++
++   nir_def *node = vtn_get_nir_ssa(b, w[5]);
++   nir_def *tmax = vtn_get_nir_ssa(b, w[6]);
++   nir_def *origin = vtn_get_nir_ssa(b, w[7]);
++   nir_def *dir = vtn_get_nir_ssa(b, w[8]);
++   nir_def *inv_dir = vtn_get_nir_ssa(b, w[9]);
++   const uint32_t flags = vtn_constant_uint(b, w[10]);
++
++   const uint64_t bvh_size = 1ull << 42;
++   const uint32_t box_sort_enable = (flags & 1) ? (1u << (63 - 32)) : 0;
++   const uint32_t triangle_return_mode = (flags & 2) ? (1u << (120 - 96)) : 0;
++   nir_def *desc = nir_imm_ivec4(nb, 0, box_sort_enable, (uint32_t)((bvh_size - 1) & 0xFFFFFFFFu),
++                                 (uint32_t)((bvh_size - 1) >> 32) | triangle_return_mode | (1u << 31));
++
++   nir_def *def = nir_bvh64_intersect_ray_amd(nb, 32, desc, node, tmax, origin, dir, inv_dir);
++   vtn_push_nir_ssa(b, w[2], def);
++   return true;
++}
+diff --git a/src/compiler/spirv/vtn_private.h b/src/compiler/spirv/vtn_private.h
+index a1b9614..22ae3c3 100644
+--- a/src/compiler/spirv/vtn_private.h
++++ b/src/compiler/spirv/vtn_private.h
+@@ -1056,6 +1056,9 @@ vtn_u64_literal(const uint32_t *w)
+    return (uint64_t)w[1] << 32 | w[0];
+ }
+ 
++bool vtn_handle_victory_amd_bvh_instruction(struct vtn_builder *b, SpvOp ext_opcode,
++                                            const uint32_t *words, unsigned count);
++
+ bool vtn_handle_amd_gcn_shader_instruction(struct vtn_builder *b, SpvOp ext_opcode,
+                                            const uint32_t *words, unsigned count);
+ 
