@@ -137,7 +137,12 @@ fn section_view_coherent(device: &ID3D12Device) -> &'static Result<(), String> {
 /// memory is one stretch of a section: a buffer placed in the region's
 /// heap. `None` leaves the caller to do what it did before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
-    if !wanted(start, len, window) {
+    // Title memory that is the card's own heap (`VICTORY_LINUX_GTT_*`) is in
+    // place whatever it holds and wherever it is: a host copy of it would have
+    // nothing to watch it by (the host's write watch cannot follow the
+    // driver's mapping) and be copied whole at every refresh.
+    let in_heap = on() && crate::inplace::gtt_region(start as usize, len.max(1) as usize).is_some();
+    if !in_heap && !wanted(start, len, window) {
         return None;
     }
     let host = crate::host::host()?;
