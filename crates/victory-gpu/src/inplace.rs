@@ -410,6 +410,31 @@ pub(crate) fn gtt_pool_heap(section: usize, offset: u64, bytes: u64) -> Option<(
         .map(|g| (g.heap.clone(), (offset - g.at) as u64))
 }
 
+/// For each 64 KiB page of `[at, at + len)` (64 KiB aligned): the card's heap
+/// that holds the page the title shows there and the page's tile in it, if
+/// every page is a view of a section made of such heaps
+/// (`VICTORY_LINUX_GTT_POOL`): what a reserved buffer's tiles map to show
+/// those pages in the title's order (renderer port 1, scattered pages).
+pub(crate) fn pool_pages(at: usize, len: usize) -> Option<Vec<(ID3D12Heap, u32)>> {
+    if !gtt_on() || at % K64 != 0 || len % K64 != 0 {
+        return None;
+    }
+    let pages: Vec<(usize, u64)> = {
+        let v = views();
+        (0..len / K64)
+            .map(|i| {
+                let page = at + i * K64;
+                let (&base, &(bytes, section, offset)) = v.views.range(..=page).next_back()?;
+                (page < base + bytes).then_some((section, offset + (page - base) as u64))
+            })
+            .collect::<Option<_>>()?
+    };
+    pages
+        .into_iter()
+        .map(|(section, offset)| gtt_pool_heap(section, offset, K64 as u64).map(|(heap, base)| (heap, (base / K64 as u64) as u32)))
+        .collect()
+}
+
 /// The caller could not show the heap mapped at `cpu`: let it go.
 pub fn title_memory_gtt_drop(cpu: usize) {
     GTT.lock().unwrap_or_else(|e| e.into_inner()).retain(|g| g.cpu != cpu);

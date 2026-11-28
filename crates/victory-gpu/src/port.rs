@@ -103,7 +103,7 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// mapped other pages there. Then, since the last line: fills read out of
 /// ported memory on the CPU, their bytes, buffer copies on the CPU that
 /// touch it, their bytes.
-static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 /// `VICTORY_PORT_BUFFERS=1`: also place contiguous-section title buffers above
 /// 4 GiB in place (zero watch, zero protect, zero refresh, zero copy-back).
@@ -172,6 +172,23 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             }
             Some(placed)
         }
+        // Scattered pages of a section made of the card's heaps
+        // (`VICTORY_LINUX_GTT_POOL`): a reserved buffer whose tiles are those
+        // pages, in the title's order.
+        Err((3, _)) if let Some(placed) = tiled_for(&host.device, host.main_queue(), start, len) => {
+            crate::inplace::counted(window, len);
+            let n = STATS[13].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                tracing::info!(
+                    start = format_args!("{start:#x}"),
+                    len,
+                    window,
+                    n,
+                    "renderer port 1: title memory in place over scattered pages of the card's heaps (VICTORY_LINUX_GTT_POOL, tiles)"
+                );
+            }
+            Some(placed)
+        }
         Err((at, why)) => {
             let n = STATS[at].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
@@ -207,6 +224,70 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
     Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
+}
+
+/// Title memory `[start, start + len)` in place over scattered pages
+/// (`VICTORY_LINUX_GTT_POOL`): a reserved buffer over its 64 KiB pages, each
+/// tile mapped to the page of the card's heaps the title shows there
+/// ([`crate::inplace::pool_pages`]), on `queue` (the lists that use it run
+/// there later). None if any page is not such a page, or the host refused.
+///
+/// What the title maps anew there lets the buffer go, as for every placed
+/// one (`crate::inplace::title_memory_freeing`).
+fn tiled_for(device: &ID3D12Device, queue: &ID3D12CommandQueue, start: u64, len: u64) -> Option<Placed> {
+    let at = start & !(K64 - 1);
+    let end = (start + len.max(1)).next_multiple_of(K64);
+    let pages = crate::inplace::pool_pages(at as usize, (end - at) as usize)?;
+    let mut made: Option<ID3D12Resource> = None;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: end - at,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    // SAFETY: plain creation on a live device.
+    unsafe { device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.ok()?;
+    let buffer = made?;
+    // One call per heap: its pages' tiles, each a region of one tile.
+    let mut heaps: Vec<(ID3D12Heap, Vec<(u32, u32)>)> = Vec::new();
+    for (i, (heap, tile)) in pages.into_iter().enumerate() {
+        match heaps.iter_mut().find(|h| h.0 == heap) {
+            Some(h) => h.1.push((i as u32, tile)),
+            None => heaps.push((heap, vec![(i as u32, tile)])),
+        }
+    }
+    for (heap, tiles) in &heaps {
+        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = tiles.iter().map(|&(i, _)| D3D12_TILED_RESOURCE_COORDINATE { X: i, Y: 0, Z: 0, Subresource: 0 }).collect();
+        let sizes = vec![D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }; tiles.len()];
+        let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; tiles.len()];
+        let starts: Vec<u32> = tiles.iter().map(|&(_, t)| t).collect();
+        let counts = vec![1u32; tiles.len()];
+        // SAFETY: a live reserved buffer and a live heap of ours; as many
+        // regions of one tile as ranges of one tile, in arrays that live
+        // through the call.
+        unsafe {
+            queue.UpdateTileMappings(
+                &buffer,
+                tiles.len() as u32,
+                Some(coords.as_ptr()),
+                Some(sizes.as_ptr()),
+                heap,
+                tiles.len() as u32,
+                Some(flags.as_ptr()),
+                Some(starts.as_ptr()),
+                Some(counts.as_ptr()),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+    }
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+    Some(Placed { buffer, heap: heaps[0].0.clone(), gpu, bias: start - at })
 }
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through

@@ -977,6 +977,14 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
+impl Host {
+    /// The queue the title's lists run on (renderer port 1's tile mappings go
+    /// on it, ahead of every list that uses them).
+    pub(crate) fn main_queue(&self) -> &ID3D12CommandQueue {
+        &self.queue
+    }
+}
+
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
