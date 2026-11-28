@@ -327,7 +327,7 @@ fn gtt_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         crate::pipeline::on_wine()
-            && ["VICTORY_LINUX_GTT_HOME", "VICTORY_LINUX_GTT_POOL"].iter().any(|n| std::env::var(n).is_ok_and(|v| v.trim() == "1"))
+            && ["VICTORY_LINUX_GTT_HOME", "VICTORY_LINUX_GTT_POOL", "VICTORY_LINUX_GTT_PRIVATE"].iter().any(|n| std::env::var(n).is_ok_and(|v| v.trim() == "1"))
     })
 }
 

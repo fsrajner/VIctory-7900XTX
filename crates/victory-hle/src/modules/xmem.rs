@@ -156,6 +156,12 @@ pub extern "system" fn XMemVirtualAlloc(
             );
         }
     }
+    // Under Wine with `VICTORY_LINUX_GTT_PRIVATE=1`: memory the card reads or
+    // writes too (`asked` has the console's GPU read-write bit), committed at
+    // once at an address of the host's choosing, is the card's own heap in the
+    // PC's memory mapped there ([`gtt_private`]): reserved here, then shown.
+    let gtt = gtt_private(asked, kind, flags, size) && constrained && !placeholder;
+    let kind = if gtt { kind & !(MEM_COMMIT | MEM_WRITE_WATCH) } else { kind };
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
     let at = unsafe {
@@ -173,6 +179,10 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    if gtt && !at.is_null() && !show_private(at as usize, size, protect) {
+        return std::ptr::null_mut();
+    }
+    let kind = if gtt { kind | MEM_COMMIT } else { kind };
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -219,6 +229,46 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
+}
+
+/// Whether memory the title asks for this way is made of the card's heap
+/// (`VICTORY_LINUX_GTT_PRIVATE=1`, under Wine with the host's mmap): committed
+/// at once, in whole 64 KiB pages, not 32-bit graphics memory (port 1's home
+/// is), and with the console's GPU read-write bit (0x2000): the card reads or
+/// writes it, so the card's heap there is what the title has, nothing copied.
+///
+/// shortcut: such memory is not write-watched (the host's watching cannot
+/// follow the driver's file): a host copy of it is copied whole; buffers in it
+/// are in place with port 1 (`VICTORY_PORT_BUFFERS`) and have none.
+fn gtt_private(asked: u32, kind: u32, flags: u64, size: usize) -> bool {
+    const GPU_READ_WRITE: u32 = 0x2000;
+    static ON: LazyLock<bool> = LazyLock::new(|| on_wine() && wine_map::on() && std::env::var("VICTORY_LINUX_GTT_PRIVATE").is_ok_and(|v| v.trim() == "1"));
+    *ON && kind & MEM_COMMIT != 0 && asked & GPU_READ_WRITE != 0 && flags & ADDRESS_32BIT == 0 && size >= PAGE && size % PAGE == 0
+}
+
+/// Shows the card's heap of `size` bytes at `at`, reserved for it
+/// ([`gtt_private`]); with memory of the process's own if that fails. False if
+/// neither could be committed (the reservation is let go).
+fn show_private(at: usize, size: usize, protect: u32) -> bool {
+    if let Some(cpu) = victory_gpu::title_memory_gtt(size) {
+        if wine_map::own_shared(at, size, cpu) {
+            victory_gpu::title_memory_gtt_at(cpu, at);
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                tracing::info!(at = format_args!("{at:#x}"), size, "title memory the card reaches is the card's own heap (VICTORY_LINUX_GTT_PRIVATE)");
+            }
+            return true;
+        }
+        victory_gpu::title_memory_gtt_drop(cpu);
+    }
+    // SAFETY: the reservation just made for it.
+    if !unsafe { VirtualAlloc(at as *const c_void, size, MEM_COMMIT, protect) }.is_null() {
+        return true;
+    }
+    commit_refused(size, "virtual memory", std::io::Error::last_os_error());
+    // SAFETY: the reservation just made, nothing in it.
+    unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    false
 }
 
 /// What the title asks its memory to be (the console's protection, with the

@@ -293,6 +293,11 @@ fn tiled_for(device: &ID3D12Device, queue: &ID3D12CommandQueue, start: u64, len:
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
 /// a view of ours of the same pages.
 fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
+    // Title memory that is the card's own heap, wherever it is
+    // (`VICTORY_LINUX_GTT_HOME`, `VICTORY_LINUX_GTT_PRIVATE`).
+    if let Some((title, len, heap)) = crate::inplace::gtt_region(at as usize, (end - at) as usize) {
+        return Ok(Region { start: title as u64, end: (title + len) as u64, heap, base: 0 });
+    }
     let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
         return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
     };
