@@ -308,6 +308,10 @@ struct Gtt {
     cpu: usize,
     title: usize,
     len: usize,
+    /// Of a section made of such heaps (`VICTORY_LINUX_GTT_POOL`): its handle
+    /// and where in it this heap starts (0, 0: none).
+    section: usize,
+    at: usize,
     heap: ID3D12Heap,
     /// The buffer the host mapped for the CPU through; kept with the mapping.
     _buffer: ID3D12Resource,
@@ -321,7 +325,10 @@ static GTT: std::sync::Mutex<Vec<Gtt>> = std::sync::Mutex::new(Vec::new());
 /// `VICTORY_LINUX_GTT_HOME=1`, under Wine: read here, once.
 fn gtt_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::pipeline::on_wine() && std::env::var("VICTORY_LINUX_GTT_HOME").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        crate::pipeline::on_wine()
+            && ["VICTORY_LINUX_GTT_HOME", "VICTORY_LINUX_GTT_POOL"].iter().any(|n| std::env::var(n).is_ok_and(|v| v.trim() == "1"))
+    })
 }
 
 /// Under Wine with `VICTORY_LINUX_GTT_HOME=1`: a heap of the card's of `len`
@@ -361,7 +368,7 @@ pub fn title_memory_gtt(len: usize) -> Option<usize> {
     })();
     match made {
         Ok((heap, buffer, cpu)) if cpu != 0 => {
-            GTT.lock().unwrap_or_else(|e| e.into_inner()).push(Gtt { cpu, title: 0, len, heap, _buffer: buffer });
+            GTT.lock().unwrap_or_else(|e| e.into_inner()).push(Gtt { cpu, title: 0, len, section: 0, at: 0, heap, _buffer: buffer });
             Some(cpu)
         }
         Ok(_) => None,
@@ -377,6 +384,30 @@ pub fn title_memory_gtt_at(cpu: usize, title: usize) {
     if let Some(g) = GTT.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|g| g.cpu == cpu) {
         g.title = title;
     }
+}
+
+/// The heap mapped at `cpu` is the part of `section` from byte `at` on
+/// (`VICTORY_LINUX_GTT_POOL`, `victory-hle`'s `xmem`).
+pub fn title_memory_gtt_chunk(cpu: usize, section: usize, at: usize) {
+    if let Some(g) = GTT.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|g| g.cpu == cpu) {
+        (g.section, g.at) = (section, at);
+    }
+}
+
+/// The card's heap that holds bytes `[offset, offset + bytes)` of `section`
+/// (made of such heaps, `VICTORY_LINUX_GTT_POOL`), and where in that heap
+/// `offset` is: what the title's view of those pages is, for a buffer placed
+/// there to read and write the title's bytes themselves.
+pub(crate) fn gtt_pool_heap(section: usize, offset: u64, bytes: u64) -> Option<(ID3D12Heap, u64)> {
+    if !gtt_on() {
+        return None;
+    }
+    let (offset, bytes) = (offset as usize, bytes as usize);
+    GTT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|g| g.section == section && g.section != 0 && g.at <= offset && offset + bytes <= g.at + g.len)
+        .map(|g| (g.heap.clone(), (offset - g.at) as u64))
 }
 
 /// The caller could not show the heap mapped at `cpu`: let it go.

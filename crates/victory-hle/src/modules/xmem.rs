@@ -489,7 +489,7 @@ const GTT_CHUNK: usize = 1 << 30;
 /// keeps). The title's views of its pages then map these heaps' pages
 /// ([`show`]), so the card and the title have one memory. None: off, or any of
 /// it failed (the heaps made are let go).
-fn gtt_pool(size: usize) -> Option<(Vec<(i32, u64, usize)>, usize)> {
+fn gtt_pool(section: usize, size: usize) -> Option<(Vec<(i32, u64, usize)>, usize)> {
     static ON: LazyLock<bool> = LazyLock::new(|| on_wine() && wine_map::on() && std::env::var("VICTORY_LINUX_GTT_POOL").is_ok_and(|v| v.trim() == "1"));
     if !*ON || size % PAGE != 0 {
         return None;
@@ -516,6 +516,7 @@ fn gtt_pool(size: usize) -> Option<(Vec<(i32, u64, usize)>, usize)> {
             return give_up(&made, "the card's heap was not made");
         };
         made.push(cpu);
+        victory_gpu::title_memory_gtt_chunk(cpu, section, at);
         let Some((fd, place)) = wine_map::drm_place(cpu, len) else {
             return give_up(&made, "its place in the driver's file was not found");
         };
@@ -1135,7 +1136,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let gtt = gtt_pool(size);
+    let gtt = gtt_pool(handle as usize, size);
     let section = Arc::new(Section {
         handle,
         pages: n,

@@ -83,6 +83,9 @@ struct Region {
     start: u64,
     end: u64,
     heap: ID3D12Heap,
+    /// Where in `heap` the title's `start` is (0 but in a section made of the
+    /// card's heaps, `VICTORY_LINUX_GTT_POOL`).
+    base: u64,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -200,7 +203,7 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
         }
     };
     let region = &regions[i];
-    let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
+    let buffer = crate::inplace::place(device, &region.heap, region.base + (at - region.start), end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
     Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
@@ -244,7 +247,22 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
                 len,
                 "renderer port 1: a stretch of the title's graphics memory that is the card's own heap (VICTORY_LINUX_GTT_HOME)"
             );
-            return Ok(Region { start: title as u64, end: (title + len) as u64, heap });
+            return Ok(Region { start: title as u64, end: (title + len) as u64, heap, base: 0 });
+        }
+        // The section is made of the card's heaps (`VICTORY_LINUX_GTT_POOL`):
+        // the stretch is a part of one of them; a buffer placed there is the
+        // title's bytes, nothing to open or check.
+        if let Some((heap, base)) = crate::inplace::gtt_pool_heap(section, offset, bytes) {
+            let n = STATS[0].load(Ordering::Relaxed);
+            if n < 16 || n.is_power_of_two() {
+                tracing::info!(
+                    start = format_args!("{first:#x}"),
+                    bytes,
+                    base = format_args!("{base:#x}"),
+                    "renderer port 1: a stretch of title memory that is a part of the card's heaps (VICTORY_LINUX_GTT_POOL)"
+                );
+            }
+            return Ok(Region { start: first, end: first + bytes, heap, base });
         }
         // Under Wine the host opens a heap on a view with memory of its own
         // and says nothing: the card read zeros there, every frame black
@@ -284,7 +302,7 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
             );
             // shortcut: the view stays mapped for good (the heap holds its
             // pages while anything names it).
-            Ok(Region { start: first, end: first + bytes, heap })
+            Ok(Region { start: first, end: first + bytes, heap, base: 0 })
         }
         Err(e) => {
             unmap();
@@ -330,7 +348,7 @@ fn open_at_home(device: &ID3D12Device, first: u64, bytes: u64) -> Result<Region,
                 attempt,
                 "renderer port 1: a stretch of the title's graphics memory opened as a host heap where the title has it (pages shown as memory of their own, under Wine)"
             );
-            return Ok(Region { start: first, end: first + bytes, heap });
+            return Ok(Region { start: first, end: first + bytes, heap, base: 0 });
         }
         tracing::warn!(
             start = format_args!("{first:#x}"),
