@@ -61,6 +61,19 @@ export VICTORY_PORT_CONSTANTS="${VICTORY_PORT_CONSTANTS-1}" VICTORY_WIDE_THREADS
 # címére leképezve: nincs userptr, a kernel nem járja be beküldésenként (vkd3d_queue sys 26 -> 2 %);
 # ab2 4 pár: 119 -> 110 ms/frame, a kép rendben. Kikapcsolás: VICTORY_LINUX_GTT_HOME=0.
 export VICTORY_LINUX_GTT_HOME="${VICTORY_LINUX_GTT_HOME-1}"
+# 2026-11-28: a teljes fizikai lappool (6,5 GB) a kártya heapjeiből áll, a 4 GiB fölötti pufferek is helyben
+# (ab2 8 pár: 104,5 -> 95,5 ms/frame medián, 6/8 pár jobb, a kép rendben). A pool a GPU memóriakeretébe
+# számít: csak akkor kapcsol be, ha az legalább 20 GB (kernelparaméter: amdgpu.gttsize=24576
+# ttm.pages_limit=6291456), különben a beküldések memóriahiánnyal elbuknak. Kikapcsolás: =0.
+gtt_mb=0
+for f in /sys/class/drm/card*/device/mem_info_gtt_total; do
+    [[ -r $f ]] && (( $(cat "$f") >> 20 > gtt_mb )) && gtt_mb=$(( $(cat "$f") >> 20 ))
+done
+if (( gtt_mb >= 20000 )); then
+    export VICTORY_LINUX_GTT_POOL="${VICTORY_LINUX_GTT_POOL-1}" VICTORY_PORT_BUFFERS="${VICTORY_PORT_BUFFERS-1}"
+elif [[ ${VICTORY_LINUX_GTT_POOL:-0} == 1 ]]; then
+    echo "Figyelem: VICTORY_LINUX_GTT_POOL=1, de a GPU memóriakerete csak $gtt_mb MB (legalább 20000 kell)." >&2
+fi
 # Egységes memória Linuxon (2026-11-27): a libdrm minden userptr-importot AMDGPU_GEM_USERPTR_ANONONLY-val
 # kér, ezért a kernel a Wine memfd-szekcióit (a title fizikai lapjait) elutasítja, és a vkd3d csendben saját
 # memóriát ad a heapnek. A shim (scripts/linux/userptr-shim) ezt az egy jelzőt törli: a kártya a szekció
