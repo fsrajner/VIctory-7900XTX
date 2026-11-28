@@ -85,6 +85,15 @@ if [[ ${VICTORY_LINUX_USERPTR_SHIM:-0} == 1 && -f $HERE/libvictory_userptr_shim.
     [[ ${XDG_CURRENT_DESKTOP:-} == gamescope ]] && export XDG_CURRENT_DESKTOP=""
     [[ ${XDG_SESSION_DESKTOP:-} == gamescope ]] && export XDG_SESSION_DESKTOP=""
 fi
+# 2026-11-28: hardveres RT a játék sugárbejáróinak (az RDNA kártya BVH-csomópont-tesztje): saját vkd3d-proton
+# (DexNomRuntime/hwbvh/) és saját Mesa (../mesa-victory), mindkettő a játék mellett, a rendszeré érintetlen
+# (építés: VIctory/scripts/linux/hwbvh/build.sh). ab2 3 pár: 95 -> 58 ms/frame, a kép tiszta.
+# Ha mind megvan, alapból ez indul; kikapcsolás: VICTORY_HW_BVH=0.
+mesa_icd="$(dirname "$HERE")/mesa-victory/share/vulkan/icd.d/radeon_icd.x86_64.json"
+if [[ ${VICTORY_HW_BVH-1} == 1 && -f $HERE/hwbvh/d3d12core.dll && -f $HERE/hwbvh/victory.exe && -f $mesa_icd ]]; then
+    export VICTORY_HW_BVH=1 VICTORY_HW_BVH_WINE=1 VK_DRIVER_FILES="${VK_DRIVER_FILES:-$mesa_icd}"
+    export VICTORY_EXE="${VICTORY_EXE:-$HERE/hwbvh/victory.exe}"
+fi
 # Útvonalak (a fork victory.toml helyett): a régi ág adataitól külön.
 mkdir -p "$HERE/cache-port" "$HERE/data-port" "$HERE/logs"
 export VICTORY_GAME_DIR="${VICTORY_GAME_DIR:-$(to_win "$(dirname "$GAME_EXE_SAVED")")}"
