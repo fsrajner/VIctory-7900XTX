@@ -1,5 +1,10 @@
 # Running on Linux
 
+> **Faster setup (2026-11-28):** see [LINUX-PERFORMANCE.md](LINUX-PERFORMANCE.md) for the
+> `linux-belobug2` branch under Proton: about 17 fps with ray tracing and FSR 4 to 4K on an RX 9070 XT
+> (the card's heaps as the title's memory, hardware ray-node tests through a Mesa and vkd3d-proton
+> built for it). This page describes an earlier setup.
+
 The title runs on Linux through Wine with **vkd3d-proton** (D3D12 → Vulkan) and
 **DXVK** (DXGI). There is no native Vulkan backend; the D3D12 layer is unchanged.
 

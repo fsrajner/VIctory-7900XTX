@@ -5489,7 +5489,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // title's 32-bit graphics heap in place, big or not. Above 4 GiB
         // (`VICTORY_PORT_BUFFERS=1`), keep `big` buffers in local GDDR6 VRAM
         // so GPU-heavy buffers do not stall over PCIe.
-        if (!big || key.0 + len <= (1u64 << 32))
+        // Memory that is the card's own heap (`VICTORY_LINUX_GTT_*`) is in place
+        // big or not: a copy of it in the card's memory would have nothing to
+        // watch it by (the host's write watch cannot follow the driver's
+        // mapping) and be copied whole at every refresh.
+        let in_heap = crate::inplace::gtt_region(key.0 as usize, len as usize).is_some();
+        if (!big || in_heap || key.0 + len <= (1u64 << 32))
             && let Some(placed) = crate::port::place_for(key.0, len, false)
         {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));

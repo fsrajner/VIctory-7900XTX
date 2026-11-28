@@ -16,6 +16,7 @@ one() { # spec
     [[ $spec == *:* ]] && envs=${spec#*:}
     (
         export VICTORY_EXE="$ROOT/DexNomRuntime/victory-$name.exe"
+        [[ $name == hwbvh* ]] && export VICTORY_EXE="$ROOT/DexNomRuntime/$name/victory.exe"
         IFS=, read -r -a kv <<<"$envs"
         for e in "${kv[@]}"; do [[ -n $e ]] && export "$e"; done
         side=""

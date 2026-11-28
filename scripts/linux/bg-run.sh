@@ -24,6 +24,7 @@ while (($#)); do
 done
 exe=$RT/victory.exe
 [[ $name != victory ]] && exe=$RT/victory-$name.exe
+[[ $name == */* ]] && exe=$name
 [[ -f $exe ]] || { echo "bg-run.sh: nincs ilyen bináris: $exe" >&2; exit 1; }
 export VICTORY_EXE=$exe BENCH_TITLE_DIR=$RT/data-port/7952987A BENCH_SNAP=$RT/bench-state-port
 out=$(mktemp "${TMPDIR:-/tmp}/bg-run.XXXXXX")
