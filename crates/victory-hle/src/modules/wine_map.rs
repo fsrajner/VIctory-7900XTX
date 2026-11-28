@@ -46,6 +46,8 @@ use windows_sys::Win32::System::Memory::{
 type Mmap = unsafe extern "sysv64" fn(*mut c_void, usize, i32, i32, i32, i64) -> *mut c_void;
 type Close = unsafe extern "sysv64" fn(i32) -> i32;
 type Munmap = unsafe extern "sysv64" fn(*mut c_void, usize) -> i32;
+type ErrnoLocation = unsafe extern "sysv64" fn() -> *mut i32;
+type Mremap = unsafe extern "sysv64" fn(*mut c_void, usize, usize, i32, *mut c_void) -> *mut c_void;
 type HandleToFd = unsafe extern "C" fn(HANDLE, u32, *mut i32, *mut u32) -> i32;
 
 const PROT_READ: i32 = 1;
@@ -60,6 +62,8 @@ struct Direct {
     mmap: Mmap,
     close: Close,
     munmap: Munmap,
+    errno: ErrnoLocation,
+    mremap: Mremap,
     handle_to_fd: HandleToFd,
 }
 
@@ -306,16 +310,18 @@ fn find() -> Result<Direct, &'static str> {
     }
     let file = host_file(path).map_err(|_| "the C library's file cannot be read")?;
     let values =
-        symbols(&file, &["mmap", "close", "munmap"]).ok_or("the C library's symbols were not found")?;
+        symbols(&file, &["mmap", "close", "munmap", "__errno_location", "mremap"]).ok_or("the C library's symbols were not found")?;
     let at = |value: usize| {
         let at = base + value;
         all.iter()
             .any(|m| m.2 && (m.0..m.1).contains(&at))
             .then_some(at)
     };
-    let ((mmap, close), munmap) = at(values[0])
+    let ((((mmap, close), munmap), errno), mremap) = at(values[0])
         .zip(at(values[1]))
         .zip(at(values[2]))
+        .zip(at(values[3]))
+        .zip(at(values[4]))
         .ok_or("the C library's functions are not where its file says")?;
     // SAFETY: the addresses of the C library's `mmap` and `close`, in its executable mappings,
     // called as the host's calling convention has them; and ntdll's export, of this signature.
@@ -324,6 +330,8 @@ fn find() -> Result<Direct, &'static str> {
             mmap: std::mem::transmute::<usize, Mmap>(mmap),
             close: std::mem::transmute::<usize, Close>(close),
             munmap: std::mem::transmute::<usize, Munmap>(munmap),
+            errno: std::mem::transmute::<usize, ErrnoLocation>(errno),
+            mremap: std::mem::transmute::<usize, Mremap>(mremap),
             handle_to_fd: std::mem::transmute::<unsafe extern "system" fn() -> isize, HandleToFd>(
                 handle_to_fd,
             ),
@@ -426,9 +434,12 @@ impl Direct {
                 offset as i64,
             );
             if at as usize != base {
+                let errno = *(self.errno)();
+                tracing::warn!(base = format_args!("{base:#x}"), len, fd, offset = format_args!("{offset:#x}"), errno, "the host's mmap refused to show pages");
                 return false;
             }
             if VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE).is_null() {
+                tracing::warn!(base = format_args!("{base:#x}"), len, error = %std::io::Error::last_os_error(), "the host's books refused pages the host's mmap showed");
                 VirtualFree(base as *mut c_void, len, MEM_DECOMMIT);
                 return false;
             }
@@ -470,52 +481,54 @@ pub(crate) fn own(base: usize, len: usize) -> bool {
     true
 }
 
-/// Makes `[base, base + len)`, a stretch of a reservation of [`Spaces`] that
-/// shows nothing, show the pages of the card's heap the host mapped for the CPU
-/// at `cpu` (`victory_gpu::title_memory_gtt`): the same mapping of the graphics
-/// driver's file, at the same place in it, a second time, here; then the host's
-/// books, as [`own`] does. False, with the range untouched, if any of it fails.
-///
-/// The host gives the driver's descriptor and the place in its file to nobody,
-/// so both are read from the host's books of this process: the place from its
-/// memory map, the descriptor from those of its open files that are the
-/// graphics driver's, the one that maps that place (a trial away from `base`
-/// first: a mapping over `base` that fails can leave it unmapped).
-pub(crate) fn own_shared(base: usize, len: usize, cpu: usize) -> bool {
-    let Some(direct) = DIRECT.as_ref() else {
-        return false;
-    };
-    let Ok((pid, maps)) = own_pid_maps() else {
-        return false;
-    };
-    // The driver's file and the place in it that `cpu` shows.
+/// Where the CPU mapping the host made of a card's heap at `cpu` (`len`
+/// bytes) lies in the graphics driver's file, and a descriptor of this process
+/// that maps that place: what maps the same pages a second time
+/// (`victory_gpu::title_memory_gtt`). The host gives neither to anybody, so
+/// both are read from its books of this process: the place from its memory map,
+/// the descriptor from those of its open files that are the graphics driver's,
+/// the one that maps that place (a trial at an address the host picks, let go at
+/// once).
+pub(crate) fn drm_place(cpu: usize, len: usize) -> Option<(i32, u64)> {
+    let direct = DIRECT.as_ref()?;
+    let (pid, maps) = own_pid_maps().ok()?;
     let Some(place) = maps.lines().filter_map(mapping).find_map(|(lo, hi, _, offset, path)| {
         ((lo..hi).contains(&cpu) && cpu + len <= hi && path.starts_with("/dev/dri/")).then_some(offset + (cpu - lo))
     }) else {
         tracing::warn!(cpu = format_args!("{cpu:#x}"), len, "the card's heap is not one mapping of the graphics driver's file");
-        return false;
+        return None;
     };
     let drivers: Vec<i32> = host_folder(&format!("/proc/{pid}/fdinfo"))
         .into_iter()
         .filter_map(|n| n.parse::<i32>().ok())
         .filter(|n| host_file(&format!("/proc/{pid}/fdinfo/{n}")).is_ok_and(|info| String::from_utf8_lossy(&info).contains("drm-driver:")))
         .collect();
-    // SAFETY: trial mappings at addresses the host picks, let go at once; then
-    // over a range of a reservation of the title's that shows nothing (the
-    // caller looked), with a descriptor that just mapped that place.
+    // SAFETY: trial mappings at addresses the host picks, let go at once.
+    let fd = drivers.iter().copied().find(|&fd| unsafe {
+        let at = (direct.mmap)(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, place as i64);
+        let ok = at as isize != -1 && !at.is_null();
+        if ok {
+            (direct.munmap)(at, len);
+        }
+        ok
+    });
+    if fd.is_none() {
+        tracing::warn!(place = format_args!("{place:#x}"), descriptors = ?drivers, "no descriptor of the graphics driver's maps the card's heap");
+    }
+    Some((fd?, place as u64))
+}
+
+/// Shows `len` bytes of the graphics driver's file at `place` ([`drm_place`])
+/// at `[base, base + len)`, a stretch of a reservation that shows nothing (the
+/// caller looked), then the host's books, as [`own`] does. False, with the
+/// stretch reserved again, if any of it fails.
+pub(crate) fn map_drm(base: usize, len: usize, fd: i32, place: u64) -> bool {
+    let Some(direct) = DIRECT.as_ref() else {
+        return false;
+    };
+    // SAFETY: over a range of a reservation that shows nothing, with a
+    // descriptor that maps that place ([`drm_place`]).
     unsafe {
-        let fd = drivers.iter().copied().find(|&fd| {
-            let at = (direct.mmap)(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, place as i64);
-            let ok = at as isize != -1 && !at.is_null();
-            if ok {
-                (direct.munmap)(at, len);
-            }
-            ok
-        });
-        let Some(fd) = fd else {
-            tracing::warn!(place = format_args!("{place:#x}"), descriptors = ?drivers, "no descriptor of the graphics driver's maps the card's heap");
-            return false;
-        };
         let at = (direct.mmap)(base as *mut c_void, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, place as i64);
         if at as usize != base {
             return false;
@@ -524,14 +537,81 @@ pub(crate) fn own_shared(base: usize, len: usize, cpu: usize) -> bool {
             VirtualFree(base as *mut c_void, len, MEM_DECOMMIT);
             return false;
         }
-        tracing::info!(
-            at = format_args!("{base:#x}"),
-            len,
-            fd,
-            place = format_args!("{place:#x}"),
-            "title memory shown as the card's own heap in the PC's memory (VICTORY_LINUX_GTT_HOME): one memory for both"
-        );
     }
+    true
+}
+
+/// Shows `len` bytes from `inside` on of the card's heap of `whole` bytes at
+/// `place` in the graphics driver's file ([`drm_place`]) at `[base, base +
+/// len)`, a range of a reservation of the title's that shows nothing (the
+/// caller unmapped it); then the host's books, as [`show`] does.
+///
+/// The driver maps such a heap only from its first byte (`drm_gem_mmap` looks
+/// its place up exactly): so all of it is mapped at an address the host picks,
+/// which costs no memory, the piece wanted is moved to `base` (`mremap`; the
+/// pages are found by their place in the file, wherever the mapping goes), and
+/// the rest let go.
+pub(crate) fn show_drm(base: usize, len: usize, fd: i32, place: u64, whole: usize, inside: usize) -> bool {
+    const MREMAP_MAYMOVE: i32 = 1;
+    const MREMAP_FIXED: i32 = 2;
+    let Some(direct) = DIRECT.as_ref() else {
+        return false;
+    };
+    if inside + len > whole {
+        return false;
+    }
+    // SAFETY: a mapping at an address the host picks, of which one piece is
+    // moved over `base` (a range of the title's that shows nothing) and the
+    // rest let go; then the host's books for `base`.
+    unsafe {
+        let all = (direct.mmap)(std::ptr::null_mut(), whole, PROT_READ | PROT_WRITE, MAP_SHARED, fd, place as i64);
+        if all as isize == -1 || all.is_null() {
+            let errno = *(direct.errno)();
+            tracing::warn!(fd, place = format_args!("{place:#x}"), whole, errno, "the card's heap could not be mapped to show a piece of it");
+            return false;
+        }
+        let all = all as usize;
+        let at = (direct.mremap)((all + inside) as *mut c_void, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, base as *mut c_void);
+        let moved = at as usize == base;
+        let errno = *(direct.errno)();
+        if moved {
+            if inside > 0 {
+                (direct.munmap)(all as *mut c_void, inside);
+            }
+            if inside + len < whole {
+                (direct.munmap)((all + inside + len) as *mut c_void, whole - inside - len);
+            }
+        } else {
+            (direct.munmap)(all as *mut c_void, whole);
+            tracing::warn!(base = format_args!("{base:#x}"), len, errno, "a piece of the card's heap could not be moved to where the title shows it");
+            return false;
+        }
+        if VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE).is_null() {
+            VirtualFree(base as *mut c_void, len, MEM_DECOMMIT);
+            return false;
+        }
+    }
+    true
+}
+
+/// Makes `[base, base + len)`, a stretch of a reservation of [`Spaces`] that
+/// shows nothing, show the pages of the card's heap the host mapped for the CPU
+/// at `cpu` (`victory_gpu::title_memory_gtt`): the same place of the graphics
+/// driver's file mapped a second time, here ([`drm_place`], [`map_drm`]).
+pub(crate) fn own_shared(base: usize, len: usize, cpu: usize) -> bool {
+    let Some((fd, place)) = drm_place(cpu, len) else {
+        return false;
+    };
+    if !map_drm(base, len, fd, place) {
+        return false;
+    }
+    tracing::info!(
+        at = format_args!("{base:#x}"),
+        len,
+        fd,
+        place = format_args!("{place:#x}"),
+        "title memory shown as the card's own heap in the PC's memory (VICTORY_LINUX_GTT_HOME): one memory for both"
+    );
     true
 }
 

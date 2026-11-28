@@ -384,6 +384,22 @@ pub fn title_memory_gtt_drop(cpu: usize) {
     GTT.lock().unwrap_or_else(|e| e.into_inner()).retain(|g| g.cpu != cpu);
 }
 
+/// Sections whose pages are the card's heaps (`VICTORY_LINUX_GTT_POOL`, made by
+/// `victory-hle`'s `xmem`), by handle: where the view of all of it is, made
+/// from the heaps' pages. Their own file holds nothing: a view of ours of the
+/// section ([`beside`]) is this one.
+static POOL_WINDOWS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// The section `section` is made of the card's heaps, with a view of all of it
+/// at `window` ([`POOL_WINDOWS`]).
+pub fn title_memory_gtt_pool_window(section: usize, window: usize) {
+    POOL_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).push((section, window));
+}
+
+fn pool_window(section: usize) -> Option<usize> {
+    POOL_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|w| w.0 == section).map(|w| w.1)
+}
+
 /// The heap that is the title's memory `[at, at + len)`, and the title address
 /// of its first byte.
 pub(crate) fn gtt_region(at: usize, len: usize) -> Option<(usize, usize, ID3D12Heap)> {
@@ -455,7 +471,10 @@ pub fn title_memory_section_gone(section: usize) {
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
-    if let Some(base) = whole.filter(|&base| base != 0) {
+    // (A view of the card's heaps is `xmem`'s, not a view of the section.)
+    let pooled = pool_window(section);
+    POOL_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.0 != section);
+    if let Some(base) = whole.filter(|&base| base != 0 && Some(base) != pooled) {
         // SAFETY: a view of ours. Who writes through it found the section
         // in a view the title saw and holds off its unmapping
         // (`crate::watch::title_memory_reading`), which came before this.
@@ -760,9 +779,10 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
         Some(w) => w.1,
         None => {
             let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+            // (Made of the card's heaps: their view, `xmem`'s.)
             // SAFETY: the whole of a section the runtime made; a view the
             // title sees is of it, so its handle is open.
-            let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
+            let base = pool_window(section).unwrap_or_else(|| unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize);
             if base == 0 {
                 tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
             }

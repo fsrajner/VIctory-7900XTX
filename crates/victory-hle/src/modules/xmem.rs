@@ -472,6 +472,66 @@ struct Section {
     /// its bytes are there and not in the section.
     home: AtomicUsize,
     at_home: Box<[std::sync::atomic::AtomicU64]>,
+    /// Under Wine with `VICTORY_LINUX_GTT_POOL=1` ([`gtt_pool`]): the section's
+    /// pages are the card's heaps in the PC's memory, [`GTT_CHUNK`] bytes each,
+    /// by the graphics driver's descriptor and place of each in its file. The
+    /// section's own file is then left untouched.
+    gtt: Option<Vec<(i32, u64, usize)>>,
+}
+
+/// The bytes of each of the card's heaps a section's pages are made of
+/// ([`Section::gtt`]): under the host's most for one allocation (4 GiB).
+const GTT_CHUNK: usize = 1 << 30;
+
+/// Under Wine with `VICTORY_LINUX_GTT_POOL=1`: a section of `size` bytes made
+/// of the card's heaps in the PC's memory (`victory_gpu::title_memory_gtt`),
+/// with a view of all of it at one address of ours (what [`Section::window`]
+/// keeps). The title's views of its pages then map these heaps' pages
+/// ([`show`]), so the card and the title have one memory. None: off, or any of
+/// it failed (the heaps made are let go).
+fn gtt_pool(size: usize) -> Option<(Vec<(i32, u64, usize)>, usize)> {
+    static ON: LazyLock<bool> = LazyLock::new(|| on_wine() && wine_map::on() && std::env::var("VICTORY_LINUX_GTT_POOL").is_ok_and(|v| v.trim() == "1"));
+    if !*ON || size % PAGE != 0 {
+        return None;
+    }
+    let mut made: Vec<usize> = Vec::new();
+    let give_up = |made: &[usize], why: &str| {
+        for &cpu in made {
+            victory_gpu::title_memory_gtt_drop(cpu);
+        }
+        tracing::warn!(size, why, "physical pages are not the card's heaps (VICTORY_LINUX_GTT_POOL): the section's file as before");
+        None
+    };
+    // A view of all of it, at an address the host picks.
+    // SAFETY: a fresh reservation of ours.
+    let window = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+    if window == 0 {
+        return give_up(&made, "no reservation for its view");
+    }
+    let mut chunks = Vec::new();
+    let mut at = 0;
+    while at < size {
+        let len = GTT_CHUNK.min(size - at);
+        let Some(cpu) = victory_gpu::title_memory_gtt(len) else {
+            return give_up(&made, "the card's heap was not made");
+        };
+        made.push(cpu);
+        let Some((fd, place)) = wine_map::drm_place(cpu, len) else {
+            return give_up(&made, "its place in the driver's file was not found");
+        };
+        if !wine_map::map_drm(window + at, len, fd, place) {
+            return give_up(&made, "its view was not mapped");
+        }
+        chunks.push((fd, place, len));
+        at += len;
+    }
+    tracing::info!(
+        size,
+        heaps = chunks.len(),
+        window = format_args!("{window:#x}"),
+        "physical pages are the card's heaps in the PC's memory (VICTORY_LINUX_GTT_POOL): one memory for the title and the card"
+    );
+    Some((chunks, window))
 }
 
 /// [`Section::home`] of a section whose pages the title shows at more than
@@ -1075,6 +1135,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    let gtt = gtt_pool(size);
     let section = Arc::new(Section {
         handle,
         pages: n,
@@ -1083,7 +1144,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         fd: wine_map::fd_of(handle),
         home: AtomicUsize::new(0),
         at_home: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        gtt: gtt.as_ref().map(|g| g.0.clone()),
     });
+    if let Some((_, window)) = gtt {
+        // [`Section::kept`]'s view of the section is the heaps' view.
+        let _ = section.window.set(window);
+        victory_gpu::title_memory_gtt_pool_window(handle as usize, window);
+    }
     if wine_map::on() && section.fd.is_none() {
         tracing::warn!(n, "the host gave no file descriptor for a section of physical pages: its pages cannot be shown (VICTORY_WINE_MAP=0 shows them as views)");
     }
@@ -2173,6 +2240,31 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
         }
         if slice.section.any_home() {
             homeless(&slice.section);
+        }
+        // Under Wine with `VICTORY_LINUX_GTT_POOL=1`: the card's heaps the
+        // section is made of, piece by piece where it crosses from one to the
+        // next ([`gtt_pool`]).
+        if let Some(chunks) = &slice.section.gtt {
+            let shown = counted(Call::Map, || {
+                let mut done = 0;
+                while done < len {
+                    let offset = slice.index * PAGE + done;
+                    let (chunk, inside) = (offset / GTT_CHUNK, offset % GTT_CHUNK);
+                    let piece = (len - done).min(GTT_CHUNK - inside);
+                    let Some(&(fd, place, whole)) = chunks.get(chunk) else {
+                        return false;
+                    };
+                    if !wine_map::show_drm(base + done, piece, fd, place, whole, inside) {
+                        return false;
+                    }
+                    done += piece;
+                }
+                true
+            });
+            if !shown {
+                tracing::warn!(address = format_args!("{base:#x}"), len, "mapping physical pages of the card's heaps failed");
+            }
+            return shown && slice.section.commit_shown(slice.index, base, len);
         }
         // Under Wine: the section's file mapped there by the host's kernel
         // (`wine_map`), committed whole as the section is.
