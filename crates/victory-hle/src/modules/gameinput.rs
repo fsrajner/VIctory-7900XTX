@@ -1447,7 +1447,6 @@ mod host {
             // to the pad (the title's start screen) saw nothing.
             // Every pad, not only the first: the title's start screen may
             // listen to another (two XInput pads under Steam Input).
-            #[cfg(feature = "diagnostics")]
             {
                 let _ = slot;
                 for vk in scripted() {
@@ -1460,10 +1459,7 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            #[cfg(feature = "diagnostics")]
             let mut down = scripted();
-            #[cfg(not(feature = "diagnostics"))]
-            let mut down = Vec::new();
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -1618,6 +1614,12 @@ mod host {
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
+    /// Without diagnostics only [`file_press`]'s Enter.
+    #[cfg(not(feature = "diagnostics"))]
+    fn scripted() -> Vec<u8> {
+        if file_press() { vec![0x0D] } else { Vec::new() }
+    }
+
     #[cfg(feature = "diagnostics")]
     fn scripted() -> Vec<u8> {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
@@ -1664,8 +1666,8 @@ mod host {
     /// every pad) for 0.2 s each time the file's modification time is new:
     /// its appearing is one press, each `touch` one more (a benchmark script
     /// presses while the title waits on its start screen). After a press
-    /// the key is let go for at least as long, so each is an edge.
-    #[cfg(feature = "diagnostics")]
+    /// the key is let go for at least as long, so each is an edge. In every
+    /// build, so release builds can be measured the same way.
     fn file_press() -> bool {
         struct Press {
             stamp: Option<std::time::SystemTime>,
