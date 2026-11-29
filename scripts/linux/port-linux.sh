@@ -100,6 +100,10 @@ fi
 # shader-eredmények nem íródnak vissza (a konzol CPU-ja nem olvassa őket); 1 MB alatt igen. Visszaírás
 # 59 -> 4,5 MB/frame, ab2 3 pár hardveres RT-vel: 56 -> 50 ms/frame, a kép tiszta. Kikapcsolás: =0.
 export VICTORY_WC_NO_BACK="${VICTORY_WC_NO_BACK-1}" VICTORY_WC_NO_BACK_MIN_KB="${VICTORY_WC_NO_BACK_MIN_KB-1024}"
+# 2026-11-29 (az RDNA4-fork alapbeállításai): 2 GB pufferen kívüli ablak a kártya CPU-ról írható memóriájában
+# (GPU_UPLOAD heap, nincs másolat és változáslista), és 4 listafordító szál. ab2 3 pár hardveres RT-vel:
+# 49 -> 46 ms/frame (48/51/49 -> 42/46/48), a kép tiszta. Kikapcsolás: VICTORY_WINDOWS_BAR_MB=0.
+export VICTORY_WINDOWS_BAR_MB="${VICTORY_WINDOWS_BAR_MB-2048}" VICTORY_THIN_THREADS="${VICTORY_THIN_THREADS-4}"
 # Útvonalak (a fork victory.toml helyett): a régi ág adataitól külön.
 mkdir -p "$HERE/cache-port" "$HERE/data-port" "$HERE/logs"
 export VICTORY_GAME_DIR="${VICTORY_GAME_DIR:-$(to_win "$(dirname "$GAME_EXE_SAVED")")}"
