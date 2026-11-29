@@ -62,6 +62,8 @@ mod indirect;
 mod inplace;
 #[cfg(windows)]
 mod port;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod predict;
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]

@@ -3205,10 +3205,23 @@ fn log_blame(frames: f64) {
             passes.into_iter().take(5).map(|(shaders, n)| format!("{shaders} {:.1}x", n as f64 / frames)).collect();
         tracing::info!(
             "waited for flights, per frame: {:.1} ms in {:.2} waits for {kind} +{len:#x} (last at {at:#x}), in shader writes declared \
-             over {from:#x}+{size:#x} (declared per frame over a megabyte or more there, by shader: {}){}{why}",
+             over {from:#x}+{size:#x} (declared per frame over a megabyte or more there, by shader: {}); the card could read it where \
+             the title wrote it: {} ({} on 256 bytes), {}{}{why}",
             us as f64 / 1e3 / frames,
             n as f64 / frames,
             passes.join(", "),
+            crate::inplace::card_reads(at, len),
+            if at % 256 == 0 { "" } else { "not" },
+            crate::shadow::peek(at as u64, len as u64).map_or_else(
+                || "no copy of a title buffer holds it".to_string(),
+                |c| {
+                    let (start, bytes) = c.span();
+                    format!(
+                        "the copy of title buffer {start:#x}+{bytes:#x} holds it ({})",
+                        if c.in_place() { "in place: the card writes title memory" } else { "in the card's memory: written back after landing" }
+                    )
+                }
+            ),
             match (why.is_empty(), kind) {
                 (true, _) => "",
                 (_, "title memory changed under shader writes") => "; not put in under them: ",
@@ -4066,6 +4079,8 @@ fn late_line(frames: f64) {
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::predict::log(frames);
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
         tracing::info!(
@@ -7953,6 +7968,8 @@ impl HostList {
                         copies += 1;
                     }
                     crate::port::filled(src, len);
+                    #[cfg(feature = "diagnostics")]
+                    crate::predict::fill(src, len);
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;

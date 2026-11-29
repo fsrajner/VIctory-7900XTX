@@ -456,6 +456,30 @@ fn pool_window(section: usize) -> Option<usize> {
     POOL_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|w| w.0 == section).map(|w| w.1)
 }
 
+/// Diagnostics: whether the card can read `[at, at + len)` where the title
+/// wrote it: `"home"` (the card's heap under the title's 32-bit graphics
+/// memory), `"pool"` (every 64 KiB page of it a view of a section made of
+/// the card's heaps), `"gtt"` (another heap of the card's under the title:
+/// `VICTORY_LINUX_GTT_PRIVATE`), `"-"` not.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn card_reads(at: usize, len: usize) -> &'static str {
+    if at_home(at, len) {
+        return "home";
+    }
+    if !gtt_on() {
+        return "-";
+    }
+    let page = at & !(K64 - 1);
+    let end = (at + len.max(1)).div_ceil(K64) * K64;
+    if pool_pages(page, end - page).is_some() {
+        "pool"
+    } else if gtt_region(at, len).is_some() {
+        "gtt"
+    } else {
+        "-"
+    }
+}
+
 /// The heap that is the title's memory `[at, at + len)`, and the title address
 /// of its first byte.
 pub(crate) fn gtt_region(at: usize, len: usize) -> Option<(usize, usize, ID3D12Heap)> {
