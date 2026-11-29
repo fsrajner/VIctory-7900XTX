@@ -96,6 +96,10 @@ if [[ ${VICTORY_HW_BVH-1} == 1 && -f $HERE/hwbvh/d3d12core.dll && -f $HERE/hwbvh
     export VICTORY_HW_BVH=1 VICTORY_HW_BVH_WINE=1 VK_DRIVER_FILES="${VK_DRIVER_FILES:-$mesa_icd}"
     export VICTORY_EXE="${VICTORY_EXE:-$HERE/hwbvh/victory.exe}"
 fi
+# 2026-11-29 (az RDNA4-fork, fcompanies/victory-linux-rdna4 mérése nyomán): a write-combined memóriába írt
+# shader-eredmények nem íródnak vissza (a konzol CPU-ja nem olvassa őket); 1 MB alatt igen. Visszaírás
+# 59 -> 4,5 MB/frame, ab2 3 pár hardveres RT-vel: 56 -> 50 ms/frame, a kép tiszta. Kikapcsolás: =0.
+export VICTORY_WC_NO_BACK="${VICTORY_WC_NO_BACK-1}" VICTORY_WC_NO_BACK_MIN_KB="${VICTORY_WC_NO_BACK_MIN_KB-1024}"
 # Útvonalak (a fork victory.toml helyett): a régi ág adataitól külön.
 mkdir -p "$HERE/cache-port" "$HERE/data-port" "$HERE/logs"
 export VICTORY_GAME_DIR="${VICTORY_GAME_DIR:-$(to_win "$(dirname "$GAME_EXE_SAVED")")}"
