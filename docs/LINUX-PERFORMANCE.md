@@ -24,9 +24,17 @@ opening scene after loading, median of 3-8 alternating pairs.
 | GTT home: the 32-bit graphics memory is the card's heap | 119 → 110 | the kernel's per-submission page walk gone |
 | GTT pool: all physical pages are the card's heaps | 104.5 → 95.5 | 8 pairs |
 | **Hardware ray-node test for the title's ray walkers** | **95 → 58** | walkers 60-80 ms → ~1 ms of card time |
+| No copy-back of write-combined memory (`VICTORY_WC_NO_BACK`) | 56 → 50 | landed bytes 59 → 4.5 MB a frame; from fcompanies/victory-linux-rdna4 |
+| 2 GB of windows in the card's memory, 4 list threads | 49 → 46 | `VICTORY_WINDOWS_BAR_MB=2048`, `VICTORY_THIN_THREADS=4`; from the same fork |
+| The builder's size copies behind their list (`VICTORY_BVH_SIZE_COPY`) | 48 → 46 | a correctness fix from the MJ26 fork (VIctory-NVIDIA 1788f11) |
 
-At 58 ms a frame (about 17 fps) the card and the CPU are about even: preparing about
-28 ms, the card about 28 ms. Before, ray tracing alone was most of the card's time.
+At 46 ms a frame (about 22 fps) the CPU's preparing is the largest part (about 27-39 ms,
+of it the copies 13-19 ms); the card takes about 16-20 ms and the copy-back 6-8 ms. Before
+the hardware ray-node test, ray tracing alone was most of the card's time.
+
+Measured and not kept, on top of all this (ab2, 3 pairs each): a release build without
+diagnostics (57 against 56 ms), `VICTORY_STORE_BESIDE` with `VICTORY_COPY_BESIDE` (50 against
+51 ms), `VICTORY_LINUX_GTT_PRIVATE` (56 against 57 ms).
 
 ## What you need
 
