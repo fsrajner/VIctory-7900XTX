@@ -1,6 +1,6 @@
 # Fast on Linux: what this branch does under Proton, and how to run it
 
-Branch `linux-belobug2`. On one PC the title went from **0.3 fps to about 17 fps in two
+Branch `linux-belobug2`. On one PC the title went from **0.3 fps to about 22 fps in four
 days**, with ray tracing on and FSR 4 Quality to 4K. The two biggest steps are possible
 only on Linux: the card's own heaps mapped at the title's addresses, and the card's
 ray-tracing hardware reached through a Mesa and a vkd3d-proton built for it.
