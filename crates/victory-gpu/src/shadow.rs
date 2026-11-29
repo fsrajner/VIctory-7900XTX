@@ -4594,6 +4594,12 @@ impl Shadow {
 
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
+    /// Whether shaders store in it by address what is not declared
+    /// ([`Shadow::keep_stores`]).
+    pub(crate) fn stores_kept(&self) -> bool {
+        self.changes_only.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn keep_stores(&self) {
         self.changes_only.store(true, Ordering::Relaxed);
     }

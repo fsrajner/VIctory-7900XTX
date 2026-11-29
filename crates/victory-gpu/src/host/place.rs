@@ -233,7 +233,42 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
-    crate::shadow::peek(src as u64, len as u64).filter(|s| s.written())
+    crate::shadow::peek(src as u64, len as u64).filter(|s| owned(s.written(), s.in_place(), s.stores_kept(), crate::memory::size_copies()))
+}
+
+/// Whether a source's host copy is the shaders' ([`shaders_own`]): written by
+/// declared shader writes, or (`by_address`, `VICTORY_BVH_SIZE_COPY=1`)
+/// stored in by address without being declared, as the ray-tracing builder
+/// stores compacted sizes; never one that is title memory itself.
+fn owned(written: bool, in_place: bool, stores_kept: bool, by_address: bool) -> bool {
+    !in_place && (written || (by_address && stores_kept))
+}
+
+/// `VICTORY_BVH_SIZE_COPY=1`: a copy of at most this many bytes out of the
+/// builder's sizes, into memory without a host copy, goes behind its list.
+const LATE_MOST: usize = 64;
+
+impl HostList {
+    /// `VICTORY_BVH_SIZE_COPY=1` (after VIctory-NVIDIA `1788f11`): whether a
+    /// copy that cannot be placed is one of the builder's compacted sizes into
+    /// memory the card does not hold (the title's own objects, which its CPU
+    /// reads). Then it is done when the list has run, from title memory, which
+    /// by then holds what the builder stored; at submission it read the size
+    /// of an older structure, and compaction copies overran their room.
+    pub(crate) fn late_size_copy(dst: usize, src: usize, len: usize) -> bool {
+        if !crate::memory::size_copies()
+            || len > LATE_MOST
+            || crate::shadow::peek(dst as u64, len as u64).is_some_and(|s| !s.in_place())
+        {
+            return false;
+        }
+        let late = match crate::shadow::peek(src as u64, len as u64) {
+            None => crate::memory::in_size_pages(src as u64, len as u64),
+            Some(s) => owned(s.written(), s.in_place(), s.stores_kept(), true),
+        };
+        crate::memory::size_copy_counted(late);
+        late
+    }
 }
 
 impl HostList {
@@ -469,6 +504,17 @@ pub(super) fn forward_fills(runs: &[&HostList], written: &[(usize, usize)]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn by_address_sources_are_the_shaders_only_when_asked() {
+        // (written, in place, stores kept, switch)
+        assert!(super::owned(true, false, false, false));
+        assert!(!super::owned(true, true, false, false));
+        assert!(!super::owned(false, false, true, false));
+        assert!(super::owned(false, false, true, true));
+        assert!(!super::owned(false, true, true, true));
+        assert!(!super::owned(false, false, false, true));
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

@@ -936,6 +936,44 @@ fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> b
         && written.first().is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
 }
 
+/// `VICTORY_BVH_SIZE_COPY=1` (off by default; after VIctory-NVIDIA
+/// `1788f11`): the title's small buffer copies out of the builder's compacted
+/// sizes take what the builder stored, not what title memory held at
+/// submission (`HostList::late_size_copy`, `host/place.rs`). Only with the
+/// builder on (`VICTORY_BVH_BUILDER=1`): nothing stores sizes otherwise.
+pub(crate) fn size_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_SIZE_COPY").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+    })
+}
+
+/// The 4 KiB pages the builder's size programs store in ([`size_copies`]).
+static SIZE_PAGES: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether `[at, at + len)` lies in pages the builder's size programs store in.
+pub(crate) fn in_size_pages(at: u64, len: u64) -> bool {
+    let pages = SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    len > 0 && (at / 4096..=(at + len - 1) / 4096).all(|p| pages.contains(&p))
+}
+
+/// With [`size_copies`]: small title copies that could not be placed, put
+/// behind their list (`late`) or left at submission; a "bvh size copy" line
+/// now and then.
+pub(crate) fn size_copy_counted(late: bool) {
+    static COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = COUNTS[usize::from(late)].fetch_add(1, Relaxed) + 1;
+    if late && (n.is_power_of_two() || n.is_multiple_of(5000)) {
+        tracing::info!(
+            "bvh size copy: {n} small copies out of the builder's sizes done behind their list, {} other small copies left at submission, {} size pages",
+            COUNTS[0].load(Relaxed),
+            SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).len()
+        );
+    }
+}
+
 /// Whether one of `lists` asks for sizes.
 pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool {
     let mut lists = lists;
@@ -1033,6 +1071,9 @@ pub(crate) fn ready(
     let builds = use_ != Use::Reads;
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
+    }
+    if builds && size_copies() && asks_size(written, constants, threads) {
+        SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(written[0] / 4096);
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
