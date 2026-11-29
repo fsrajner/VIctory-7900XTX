@@ -1,6 +1,6 @@
 # Fast on Linux: what this branch does under Proton, and how to run it
 
-Branch `linux-belobug2`. On one PC the title went from **0.3 fps to about 22 fps in four
+Branch `linux-belobug2`. On one PC the title went from **0.3 fps to about 23 fps in four
 days**, with ray tracing on and FSR 4 Quality to 4K. The two biggest steps are possible
 only on Linux: the card's own heaps mapped at the title's addresses, and the card's
 ray-tracing hardware reached through a Mesa and a vkd3d-proton built for it.
@@ -27,10 +27,13 @@ opening scene after loading, median of 3-8 alternating pairs.
 | No copy-back of write-combined memory (`VICTORY_WC_NO_BACK`) | 56 → 50 | landed bytes 59 → 4.5 MB a frame; from fcompanies/victory-linux-rdna4 |
 | 2 GB of windows in the card's memory, 4 list threads | 49 → 46 | `VICTORY_WINDOWS_BAR_MB=2048`, `VICTORY_THIN_THREADS=4`; from the same fork |
 | The builder's size copies behind their list (`VICTORY_BVH_SIZE_COPY`) | 48 → 46 | a correctness fix from the MJ26 fork (VIctory-NVIDIA 1788f11) |
+| **Constant buffers read where the title wrote them** (`VICTORY_PORT_CBV` + `VICTORY_LINUX_GTT_PRIVATE`) | **46 → 43** (all of today's defaults: 47 → 45) | the submitting thread's waits for the card 16.6 → 3 ms a frame |
 
-At 46 ms a frame (about 22 fps) the CPU's preparing is the largest part (about 27-39 ms,
-of it the copies 13-19 ms); the card takes about 16-20 ms and the copy-back 6-8 ms. Before
-the hardware ray-node test, ray tracing alone was most of the card's time.
+At 43-45 ms a frame (about 23 fps) the CPU's preparing is still the largest part, but it
+no longer waits on the card for constants (see below); what is left there is mostly finding
+out what the title changed (about 10 ms of refreshes that copy nothing, 2-5 ms asking the
+write watch), not moving bytes (0.5 MB a frame goes up). Before the hardware ray-node test,
+ray tracing alone was most of the card's time.
 
 Measured and not kept, on top of all this (ab2, 3 pairs each): a release build without
 diagnostics (57 against 56 ms), `VICTORY_STORE_BESIDE` with `VICTORY_COPY_BESIDE` (50 against
@@ -126,12 +129,33 @@ Three steps use this:
     first byte, so the whole heap is mapped and the piece moved with `mremap`;
   - port 1 places buffers in them (`Region::base`), and buffers over scattered pages get
     reserved buffers whose tiles map the pages (`UpdateTileMappings`).
-- **Private** (`VICTORY_LINUX_GTT_PRIVATE=1`, off): the title's private GPU memory
+- **Private** (`VICTORY_LINUX_GTT_PRIVATE=1`, on with the larger GTT limit): the title's private GPU memory
   (`XMemVirtualAlloc` with the GPU read-write bit) too.
   - 3,784 more buffers are in place, big ones included: a copy of such memory in the
     card's memory would have nothing to watch it by and would be copied whole.
-  - With hardware ray tracing it measured even: 56 against 57 ms. It is left off because
-    it takes more GTT for no gain.
+  - Alone it measured even (56 against 57 ms); with renderer port 5 it is what lets the
+    card read the title's constants in place (below), so it is on by default.
+
+### Constants read where the title wrote them (`VICTORY_PORT_CBV`, `VICTORY_LINUX_GTT_PRIVATE`)
+
+`VICTORY_PREDICT_STATS=1` (diagnostics builds) measured the CPU's fills of constant
+buffers at the opening: about 10,500 a frame (6 MB), 83 % read again at the same place in
+the same frame, 91 % with the same bytes as the time before, 75-80 % back at the same place
+one frame later: constants that stand still, not a moving ring. The 16 ms a frame the
+submitting thread waited for the card came from three small blocks (0x120, 0x220 and 0xb0
+bytes): the card writes them, and the title's CPU writes them again after sending, which a
+console allows because its card reads memory when it gets there.
+
+With `VICTORY_LINUX_GTT_PRIVATE=1` the title's private GPU memory is the card's heaps too,
+and those blocks are title buffers in place: the card writes title memory itself. Renderer
+port 5 (`VICTORY_PORT_CBV=1`, already in the runtime) then has shaders read constant
+buffers as raw bytes (16-byte aligned, so the 256-byte rule of constant buffer views does
+not matter) where the title has them. The card reads them in order when it runs, as on the
+console: no copy and no wait. The waits went from 16.6 to about 3 ms a frame, the fills
+and copies from 4 to 0.5 ms; ab2 46 → 43 ms. The picture is clean.
+
+Both are on by default with the larger GTT limit. The first run translates the shaders
+again (the switch is part of the shader cache's key).
 
 ### Hardware ray tracing (`VICTORY_HW_BVH_WINE`, `scripts/linux/hwbvh`)
 
@@ -183,7 +207,6 @@ The measurement notes, with what did not help, are in `findings-proton-2.md`.
 ## Known limits
 
 - `noRT` gives many artifacts: the title's ray queries answer "no hit".
-- `VICTORY_LINUX_GTT_PRIVATE`: works, no gain measured, off.
 - Only measured on one RDNA 4 card. RDNA 2 and RDNA 3 should run the same paths, but
   have not been tried.
 

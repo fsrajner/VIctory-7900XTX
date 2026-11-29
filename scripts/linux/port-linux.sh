@@ -71,6 +71,13 @@ for f in /sys/class/drm/card*/device/mem_info_gtt_total; do
 done
 if (( gtt_mb >= 20000 )); then
     export VICTORY_LINUX_GTT_POOL="${VICTORY_LINUX_GTT_POOL-1}" VICTORY_PORT_BUFFERS="${VICTORY_PORT_BUFFERS-1}"
+    # 2026-11-29: a játék privát GPU-memóriája is a kártya heapje, és a konstanspufferek ott olvasódnak, ahol
+    # a játék írta őket (renderer port 5: a shaderek nyers bájtként olvassák, 16 bájtos igazítással). A három
+    # kis konstanspuffer, amelyre a beküldő szál frame-enként 13-18 ms-ot várt (a játék az elküldés után ír
+    # beléjük, mint konzolon szabad), így helyben van: a kártya sorrendben, futáskor olvassa, nincs várakozás
+    # és nincs másolás (VICTORY_PREDICT_STATS mérése). ab2 3 pár: 46 -> 43 ms/frame, a kép tiszta. Az első
+    # futás a shadereket újrafordítja (a kapcsoló a shader-gyorsítótár kulcsában van). Kikapcsolás: =0.
+    export VICTORY_LINUX_GTT_PRIVATE="${VICTORY_LINUX_GTT_PRIVATE-1}" VICTORY_PORT_CBV="${VICTORY_PORT_CBV-1}"
 elif [[ ${VICTORY_LINUX_GTT_POOL:-0} == 1 ]]; then
     echo "Figyelem: VICTORY_LINUX_GTT_POOL=1, de a GPU memóriakerete csak $gtt_mb MB (legalább 20000 kell)." >&2
 fi
@@ -100,6 +107,8 @@ fi
 # 2026-11-29 (az RDNA4-fork, fcompanies/victory-linux-rdna4 mérése nyomán): a write-combined memóriába írt
 # shader-eredmények nem íródnak vissza (a konzol CPU-ja nem olvassa őket); 1 MB alatt igen. Visszaírás
 # 59 -> 4,5 MB/frame, ab2 3 pár hardveres RT-vel: 56 -> 50 ms/frame, a kép tiszta. Kikapcsolás: =0.
+# (Az RDNA4-fork VICTORY_TEXTURE_ROOM_PERCENT=80 és VICTORY_CARD_BUFFERS_MIN_KB=64 beállítása magában 47 -> 46
+# ms/frame volt, a port 5 mellett már semleges (ab2 3 pár: 45 / 46), ezért nincs alapból bekapcsolva.)
 export VICTORY_WC_NO_BACK="${VICTORY_WC_NO_BACK-1}" VICTORY_WC_NO_BACK_MIN_KB="${VICTORY_WC_NO_BACK_MIN_KB-1024}"
 # 2026-11-29 (az RDNA4-fork alapbeállításai): 2 GB pufferen kívüli ablak a kártya CPU-ról írható memóriájában
 # (GPU_UPLOAD heap, nincs másolat és változáslista), és 4 listafordító szál. ab2 3 pár hardveres RT-vel:
