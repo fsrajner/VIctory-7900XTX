@@ -212,6 +212,8 @@ struct Stats {
     packed: u64,
     packed_bytes: u64,
     gone: u64,
+    /// Of them, replaced by another one at the same address.
+    replaced: u64,
     /// Pages that came for an address in constants, a written view, another
     /// view, a structure named in upload memory.
     came: [u64; 4],
@@ -482,6 +484,32 @@ impl Memory {
         self.stats.gone += 1;
     }
 
+    /// `VICTORY_BVH_KEEP_REPLACED=1`: the packed structure at `address` gave
+    /// way to another one at the same address ([`Memory::land`]): as
+    /// [`Memory::gone`], but its pages stay where they are, and the new
+    /// structure takes them as they are.
+    ///
+    /// Given back and placed again, they would go to other places in the
+    /// arenas (the free list hands them out last-in first), while the
+    /// submission that lands the new structure has asked the write watch
+    /// already: the card's directory would still name the old places when
+    /// the builder unpacks the new structure there, and its packed bytes
+    /// would go up to the new places, where nothing unpacks them again. Rays
+    /// then walk packed bytes as nodes. Port of VIctory-NVIDIA `49269a7`.
+    fn replaced(&mut self, address: u64) {
+        self.stats.replaced += 1;
+        if !keep_replaced() {
+            return self.gone(address);
+        }
+        let Some(packed) = self.packed.remove(&address) else { return };
+        for page in address / PAGE..=(address + packed.len - 1) / PAGE {
+            if let Some(held) = self.pages.get_mut(&page) {
+                held.owners = held.owners.saturating_sub(1);
+            }
+        }
+        self.stats.gone += 1;
+    }
+
     /// Whether the packed structure at `address` is still in title memory.
     fn there(&self, address: u64) -> bool {
         let mut header = [0u8; 8];
@@ -639,7 +667,7 @@ impl Memory {
                 return;
             }
             if known.header != header {
-                self.gone(address);
+                self.replaced(address);
             }
         }
         let last = (address + len - 1) / PAGE;
@@ -845,7 +873,7 @@ impl Memory {
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
-             {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
+             {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went ({} replaced), \
              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; \
              since the last line {} different pages faulted, {:.1} a frame left without a copy by the bounds ({} in all)",
             self.pages.len(),
@@ -865,6 +893,7 @@ impl Memory {
             self.windows,
             s.packed_bytes >> 10,
             s.gone,
+            s.replaced,
             s.came[0],
             s.came[1],
             s.came[2],
@@ -972,6 +1001,13 @@ pub(crate) fn size_copy_counted(late: bool) {
             SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).len()
         );
     }
+}
+
+/// `VICTORY_BVH_KEEP_REPLACED=1` (off by default): a packed structure
+/// replaced at the same address keeps its pages.
+fn keep_replaced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BVH_KEEP_REPLACED").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Whether one of `lists` asks for sizes.
@@ -1209,7 +1245,10 @@ pub(crate) fn ready(
     }
     #[cfg(feature = "diagnostics")]
     if use_ == Use::Reads {
-        m.dump.walked(addresses);
+        {
+            let frame = m.frame;
+            m.dump.walked(frame, addresses);
+        }
     }
     let directory = &m.directory.1;
     Some(Ready {
@@ -1324,7 +1363,9 @@ mod dump {
 
     #[derive(Default)]
     pub(super) struct Dump {
-        walked: std::collections::BTreeSet<u64>,
+        /// Structures the walking programs were given: the first and the
+        /// last frame, how often (to tell the ones walked at the dump).
+        walked: std::collections::BTreeMap<u64, (u64, u64, u64)>,
         /// Views the builder was given to write outside buffers: the first
         /// and the last frame, how often.
         pub(super) built: std::collections::BTreeMap<u64, (u64, u64, u64)>,
@@ -1334,9 +1375,16 @@ mod dump {
     }
 
     impl Dump {
-        pub(super) fn walked(&mut self, addresses: &[u64]) {
-            if !self.done && self.walked.len() < 64 {
-                self.walked.extend(addresses);
+        pub(super) fn walked(&mut self, frame: u64, addresses: &[u64]) {
+            if !self.done || self.due.is_some() {
+                for &a in addresses {
+                    if a == 0 || !self.walked.contains_key(&a) && self.walked.len() >= 4096 {
+                        continue;
+                    }
+                    let e = self.walked.entry(a).or_insert((frame, frame, 0));
+                    e.1 = frame;
+                    e.2 += 1;
+                }
             }
         }
     }
@@ -1373,8 +1421,8 @@ mod dump {
                 }
                 let copies = self.dump.due.take().map(|d| d.1).unwrap_or_default();
                 let mut text = String::new();
-                for a in &self.dump.walked {
-                    text += &format!("walked {a:#x}\n");
+                for (a, (first, last, n)) in &self.dump.walked {
+                    text += &format!("walked {a:#x} {first} {last} {n}\n");
                 }
                 for (a, (first, last, n)) in &self.dump.built {
                     text += &format!("built {a:#x} {first} {last} {n}\n");
