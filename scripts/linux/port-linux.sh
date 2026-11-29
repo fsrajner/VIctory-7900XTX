@@ -104,6 +104,10 @@ export VICTORY_WC_NO_BACK="${VICTORY_WC_NO_BACK-1}" VICTORY_WC_NO_BACK_MIN_KB="$
 # (GPU_UPLOAD heap, nincs másolat és változáslista), és 4 listafordító szál. ab2 3 pár hardveres RT-vel:
 # 49 -> 46 ms/frame (48/51/49 -> 42/46/48), a kép tiszta. Kikapcsolás: VICTORY_WINDOWS_BAR_MB=0.
 export VICTORY_WINDOWS_BAR_MB="${VICTORY_WINDOWS_BAR_MB-2048}" VICTORY_THIN_THREADS="${VICTORY_THIN_THREADS-4}"
+# 2026-11-29 (MJ26-fork, a VIctory-NVIDIA 1788f11 nyomán): a BVH-építő tömörített méreteinek kis másolatai a
+# lista lefutása után (beküldéskor egy régebbi struktúra méretét olvasták, és a tömörítés túlírt). Csak a
+# BVH-építővel (rt preset). ab2 3 pár: 48 -> 46 ms/frame. Kikapcsolás: =0.
+export VICTORY_BVH_SIZE_COPY="${VICTORY_BVH_SIZE_COPY-1}"
 # Útvonalak (a fork victory.toml helyett): a régi ág adataitól külön.
 mkdir -p "$HERE/cache-port" "$HERE/data-port" "$HERE/logs"
 export VICTORY_GAME_DIR="${VICTORY_GAME_DIR:-$(to_win "$(dirname "$GAME_EXE_SAVED")")}"
