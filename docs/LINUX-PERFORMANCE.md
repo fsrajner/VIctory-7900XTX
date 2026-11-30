@@ -1,6 +1,6 @@
 # Fast on Linux: what this branch does under Proton, and how to run it
 
-Branch `linux-belobug2`. On one PC the title went from **0.3 fps to about 23 fps in four
+Branch `linux-belobug2`. On one PC the title went from **0.3 fps to about 26 fps in five
 days**, with ray tracing on and FSR 4 Quality to 4K. The two biggest steps are possible
 only on Linux: the card's own heaps mapped at the title's addresses, and the card's
 ray-tracing hardware reached through a Mesa and a vkd3d-proton built for it.
@@ -28,6 +28,7 @@ opening scene after loading, median of 3-8 alternating pairs.
 | 2 GB of windows in the card's memory, 4 list threads | 49 → 46 | `VICTORY_WINDOWS_BAR_MB=2048`, `VICTORY_THIN_THREADS=4`; from the same fork |
 | The builder's size copies behind their list (`VICTORY_BVH_SIZE_COPY`) | 48 → 46 | a correctness fix from the MJ26 fork (VIctory-NVIDIA 1788f11) |
 | **Constant buffers read where the title wrote them** (`VICTORY_PORT_CBV` + `VICTORY_LINUX_GTT_PRIVATE`) | **46 → 43** (all of today's defaults: 47 → 45) | the submitting thread's waits for the card 16.6 → 3 ms a frame |
+| **In-place indirect records clamped once per run between the title's waits** (`VICTORY_PORT_CONSTANTS_ORDER_BATCH=sync`) | **51 → 39** | 3,600 clamps a frame, each between two full waits on the card, become ~185 batches |
 
 At 43-45 ms a frame (about 23 fps) the CPU's preparing is still the largest part, but it
 no longer waits on the card for constants (see below); what is left there is mostly finding
@@ -156,6 +157,25 @@ and copies from 4 to 0.5 ms; ab2 46 → 43 ms. The picture is clean.
 
 Both are on by default with the larger GTT limit. The first run translates the shaders
 again (the switch is part of the shader cache's key).
+
+### Indirect records clamped per run (`VICTORY_PORT_CONSTANTS_ORDER_BATCH=sync`)
+
+`VICTORY_GPU_STAMPS=1` (stamps around draws too) and `VICTORY_CARD_SPANS=1` showed the card
+working 38-44 ms a frame on our submissions, but only ~15 ms of it in draws and dispatches.
+Most of the rest was some 8,100 full waits on the card a frame: renderer port 1 clamps each
+of ~3,600 indirect executions whose records lie in title memory in place right before it,
+between two waits for every earlier shader write.
+
+A record the card writes can only be relied on by the title after a wait for the work that
+writes it, on the console too, which it records as a barrier. So `=sync` keeps a run of
+such executions in one batch across draws and dispatches and ends it only at the title's
+waits (barriers, pipeline syncs), copies, clears, resolves and value writes or waits. The
+earlier try that kept batches across draws also kept them across barriers, and palms came
+and went in a cutscene. ~185 batches a frame; ab2 51 → 39 ms (with the order off entirely
+46 → 39), picture clean. The boat cutscene where palms once flickered has not been checked.
+
+Measured and not kept the same day: six list threads (no gain), windows above 4 GiB in
+place (`VICTORY_PORT_WINDOWS=1`, worse: 46 → 54 ms).
 
 ### Hardware ray tracing (`VICTORY_HW_BVH_WINE`, `scripts/linux/hwbvh`)
 
