@@ -384,6 +384,31 @@ fn in_place_batch() -> Option<u32> {
     asked
 }
 
+/// With [`in_place_batch`]: whether a run of executions with arguments in
+/// place goes on across draws and dispatches, and ends only where the title
+/// waits for earlier work (a barrier or a pipeline sync), copies, clears,
+/// resolves or writes or waits for a value
+/// (`VICTORY_PORT_CONSTANTS_ORDER_BATCH=sync`).
+///
+/// Why that is enough: an execution's record that the card writes is
+/// written by shaders, and on the console too the command processor fetches
+/// a record when it gets to the execution, while the shaders recorded before
+/// it may still be running. The title can only rely on a record written by
+/// earlier work after a wait for that work, which it records as a barrier
+/// (here [`State::synced`]). So after the last such wait, nothing the title
+/// recorded before an execution can still change its record, and the batch
+/// opened after that wait reads what the execution would read. The earlier
+/// try that kept a batch open across draws (`VICTORY_PORT_CONSTANTS_ORDER_ALONE=0`,
+/// run pop-15: palms came and went) also kept it across barriers.
+///
+/// Measured (ab2, 3 pairs, the opening scene): without the order at all
+/// (`VICTORY_PORT_CONSTANTS_ORDER=0`) 46 -> 39 ms a frame; 3,600 clamps a
+/// frame alone, each between two waits, are most of that.
+fn run_to_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS_ORDER_BATCH").is_ok_and(|v| v.trim() == "sync"))
+}
+
 /// [`in_place_batch`] from the variable's value.
 fn run_most(value: Option<&str>) -> Option<u32> {
     match value.map(str::trim) {
@@ -421,6 +446,14 @@ impl InPlaceRun {
         self.members = 0;
     }
 
+    /// A draw or dispatch was recorded: the run ends, but not with
+    /// [`run_to_sync`].
+    fn end_unless_sync(&mut self) {
+        if !run_to_sync() {
+            self.end();
+        }
+    }
+
     /// Where the next execution with arguments in place is clamped: `one`,
     /// it reads one record with no count (what a batch takes); `most`, the
     /// executions a batch may be read by ([`in_place_batch`], `None`: off).
@@ -441,9 +474,9 @@ impl InPlaceRun {
     fn ran(&mut self, opened: bool, writes: bool) {
         let pending = std::mem::take(&mut self.pending);
         self.members = match (writes, opened) {
-            (true, _) => 0,
-            (false, true) => 1,
-            (false, false) => pending,
+            (true, _) if !run_to_sync() => 0,
+            (_, true) => 1,
+            (_, false) => pending,
         };
     }
 }
@@ -3511,7 +3544,7 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
-        self.run.end();
+        self.run.end_unless_sync();
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -3996,7 +4029,7 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
-        self.run.end();
+        self.run.end_unless_sync();
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = mesh_test() != 1
@@ -4539,7 +4572,7 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
-        self.run.end();
+        self.run.end_unless_sync();
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         let ready = self.prepare(list, false);
@@ -4653,7 +4686,7 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
-        self.run.end();
+        self.run.end_unless_sync();
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
@@ -4690,7 +4723,7 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
-        self.run.end();
+        self.run.end_unless_sync();
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -4700,7 +4733,7 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
-        self.run.end();
+        self.run.end_unless_sync();
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
         }

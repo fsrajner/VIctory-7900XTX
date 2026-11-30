@@ -109,6 +109,11 @@ fi
 # 59 -> 4,5 MB/frame, ab2 3 pár hardveres RT-vel: 56 -> 50 ms/frame, a kép tiszta. Kikapcsolás: =0.
 # (Az RDNA4-fork VICTORY_TEXTURE_ROOM_PERCENT=80 és VICTORY_CARD_BUFFERS_MIN_KB=64 beállítása magában 47 -> 46
 # ms/frame volt, a port 5 mellett már semleges (ab2 3 pár: 45 / 46), ezért nincs alapból bekapcsolva.)
+# 2026-11-30: a port 1 helyben olvasott indirekt rajzolásainak ellenőrzése kötegben, a játék barrierjei között
+# (a konzol szabálya: a GPU által írt paramétert a játék csak barrier után olvashatja), nem egyenként két teljes
+# GPU-várakozással: 3600 ellenőrzés helyett ~185 köteg frame-enként. ab2 3 pár: 51 -> 39 ms/frame, a kép tiszta
+# (pálmák, utca, karakterek rendben). Kikapcsolás: VICTORY_PORT_CONSTANTS_ORDER_BATCH= (üres) vagy 0.
+export VICTORY_PORT_CONSTANTS_ORDER_BATCH="${VICTORY_PORT_CONSTANTS_ORDER_BATCH-sync}"
 export VICTORY_WC_NO_BACK="${VICTORY_WC_NO_BACK-1}" VICTORY_WC_NO_BACK_MIN_KB="${VICTORY_WC_NO_BACK_MIN_KB-1024}"
 # 2026-11-29 (az RDNA4-fork alapbeállításai): 2 GB pufferen kívüli ablak a kártya CPU-ról írható memóriájában
 # (GPU_UPLOAD heap, nincs másolat és változáslista), és 4 listafordító szál. ab2 3 pár hardveres RT-vel:
