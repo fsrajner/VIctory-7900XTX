@@ -112,8 +112,25 @@ pub(crate) fn buffers_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_BUFFERS").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `VICTORY_PORT_WINDOWS=1` (with `VICTORY_PORT_BUFFERS=1`): windows of title
+/// memory outside buffers above 4 GiB are placed too, where their pages are
+/// the card's heaps or one stretch of a section; where not, a copy as before.
+///
+/// Why: with the GTT pool some 950 windows (4.5 GB) at the opening still had
+/// copies in the card's memory, and the submitting thread brought them up to
+/// date 7,000 times a frame (10-18 ms), 99 % of them finding nothing new.
+/// Measured: worse (ab2 3 pairs 46 -> 54 ms a frame): most of those windows
+/// are not section views (memory of the title's own, or its GPU address
+/// space) and were refused all the same, and the 300 placed cost more than
+/// their copies. Off.
+pub(crate) fn windows_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_WINDOWS").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Whether `[at, at + len)` may be ported: below 4 GiB with `VICTORY_PORT_CONSTANTS=1`,
-/// or contiguous-section title buffers above 4 GiB with `VICTORY_PORT_BUFFERS=1`.
+/// or contiguous-section title buffers above 4 GiB with `VICTORY_PORT_BUFFERS=1`
+/// (windows too with `VICTORY_PORT_WINDOWS=1`).
 pub(crate) fn wanted(at: u64, len: u64, window: bool) -> bool {
     let Some(end) = at.checked_add(len) else {
         return false;
@@ -124,7 +141,7 @@ pub(crate) fn wanted(at: u64, len: u64, window: bool) -> bool {
     if end <= LOW {
         on()
     } else {
-        !window && buffers_on()
+        (!window || windows_on()) && buffers_on()
     }
 }
 
