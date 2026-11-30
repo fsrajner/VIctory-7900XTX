@@ -6,6 +6,12 @@
 //! of the ray-tracing structure builder, a program that walks the structures
 //! (it reads title memory by address), and the others.
 //!
+//! `VICTORY_GPU_STAMPS=1` puts stamps around draws too (direct draws, mesh
+//! dispatches, indirect draws) and adds a line of the card's whole span a
+//! frame (the first stamp to the last): what the stamped work does not
+//! cover of it is the card's time between them (barriers, copies, clears,
+//! steps of ours, FSR, waits on the card) or idle.
+//!
 //! What a pair measures: from the moment the work ahead of the first stamp
 //! was done to the moment the dispatch's was. Work of other queues that runs
 //! at the same time is in it; a dispatch that overlaps the one ahead of it is
@@ -32,6 +38,12 @@ pub(crate) enum Kind {
     Walks,
     /// Any other compute dispatch.
     Other,
+    /// A direct draw (indexed or not).
+    Draw,
+    /// A direct mesh dispatch.
+    Mesh,
+    /// An indirect draw or mesh dispatch.
+    Indirect,
 }
 
 impl Kind {
@@ -40,6 +52,9 @@ impl Kind {
             Kind::Builder => "the structure builder",
             Kind::Walks => "programs that walk the structures",
             Kind::Other => "other dispatches",
+            Kind::Draw => "direct draws",
+            Kind::Mesh => "direct mesh dispatches",
+            Kind::Indirect => "indirect draws and mesh dispatches",
         }
     }
 }
@@ -79,13 +94,22 @@ struct Sums {
     pipelines: HashMap<usize, (Kind, u64, u64)>,
     /// Pairs never written (their list did not run).
     lost: u64,
+    /// By frame: the first start and the last end stamped.
+    spans: HashMap<u64, (u64, u64)>,
 }
 
 static SUMS: Mutex<Option<Sums>> = Mutex::new(None);
 
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAMPS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAMPS").is_some_and(|v| v == "1") || draws_on())
+}
+
+/// Whether draws are stamped too, and the card's span a frame is reported
+/// (`VICTORY_GPU_STAMPS=1`).
+pub(crate) fn draws_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_STAMPS").is_some_and(|v| v == "1"))
 }
 
 fn ring() -> Option<&'static Ring> {
@@ -192,6 +216,8 @@ fn read(ring: &Ring, sums: &mut Sums, now: u64) {
             at.add(1).write_volatile(0);
         }
         let took = end.saturating_sub(start);
+        let span = sums.spans.entry(p.frame).or_insert((u64::MAX, 0));
+        *span = (span.0.min(start), span.1.max(end));
         let k = sums.kinds.entry(p.kind).or_default();
         *k = (k.0 + 1, k.1 + took);
         let e = sums.pipelines.entry(p.pso).or_insert((p.kind, 0, 0));
@@ -210,8 +236,9 @@ pub(crate) fn line(frames: f64) {
     };
     read(ring, sums, crate::frame::current());
     let ms = |ticks: u64| ticks as f64 / ring.ticks_per_ms / frames;
-    let mut kinds: Vec<String> = [Kind::Builder, Kind::Walks, Kind::Other]
+    let mut kinds: Vec<String> = [Kind::Builder, Kind::Walks, Kind::Other, Kind::Draw, Kind::Mesh, Kind::Indirect]
         .iter()
+        .filter(|k| matches!(k, Kind::Builder | Kind::Walks | Kind::Other) || draws_on())
         .map(|k| {
             let (n, t) = sums.kinds.get(k).copied().unwrap_or_default();
             format!("{} {:.1} ms in {:.0}", k.name(), ms(t), n as f64 / frames)
@@ -219,12 +246,39 @@ pub(crate) fn line(frames: f64) {
         .collect();
     kinds.push(format!("{:.1} pairs not written", sums.lost as f64 / frames));
     tracing::info!("renderer port RT: the card's time on dispatches per frame, by their own stamps (VICTORY_RT_STAMPS=1): {}", kinds.join(", "));
+    if draws_on() {
+        // Whole frames only: those no pair of is still waiting.
+        let open: std::collections::HashSet<u64> = sums.pending.iter().map(|p| p.frame).collect();
+        let done: Vec<u64> = sums.spans.keys().copied().filter(|f| !open.contains(f)).collect();
+        let (mut n, mut span) = (0u64, 0u64);
+        for f in done {
+            if let Some((a, b)) = sums.spans.remove(&f)
+                && b > a
+            {
+                n += 1;
+                span += b - a;
+            }
+        }
+        let stamped: u64 = sums.kinds.values().map(|k| k.1).sum();
+        if n > 0 {
+            let per = |t: u64| t as f64 / ring.ticks_per_ms / n as f64;
+            let stamped_per = stamped as f64 / ring.ticks_per_ms / frames;
+            tracing::info!(
+                "the card's span a frame, first stamp to last (VICTORY_GPU_STAMPS=1): {:.1} ms over {n} frames; stamped draws and \
+                 dispatches {:.1} ms of it; the rest {:.1} ms is between them (barriers, copies, clears, steps of ours, FSR, \
+                 waits on the card) or idle",
+                per(span),
+                stamped_per,
+                per(span) - stamped_per,
+            );
+        }
+    }
     let mut top: Vec<(usize, (Kind, u64, u64))> = sums.pipelines.drain().collect();
     top.sort_unstable_by_key(|(_, (_, _, t))| std::cmp::Reverse(*t));
-    for (pso, (kind, n, t)) in top.into_iter().take(12) {
+    for (pso, (kind, n, t)) in top.into_iter().take(if draws_on() { 24 } else { 12 }) {
         let name = sums.names.get(&pso).map_or("?", String::as_str);
         tracing::info!(
-            "renderer port RT: dispatches by their own stamps per frame: {:.2} ms in {:.1} ({}) {name}",
+            "renderer port RT: draws and dispatches by their own stamps per frame: {:.2} ms in {:.1} ({}) {name}",
             ms(t),
             n as f64 / frames,
             kind.name()

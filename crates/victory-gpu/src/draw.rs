@@ -3474,6 +3474,26 @@ impl State {
         });
     }
 
+    /// Diagnostics: the first stamp around a draw (`VICTORY_GPU_STAMPS=1`).
+    #[cfg(feature = "diagnostics")]
+    fn draw_stamp(&self, list: &HostList) -> Option<usize> {
+        if !crate::host::rtstamps::draws_on() {
+            return None;
+        }
+        crate::host::rtstamps::before(&list.list)
+    }
+
+    /// Diagnostics: the second stamp around a draw, named by its pipeline.
+    #[cfg(feature = "diagnostics")]
+    fn draw_stamped(&self, list: &HostList, stamp: Option<usize>, kind: crate::host::rtstamps::Kind) {
+        if stamp.is_none() {
+            return;
+        }
+        let (pso, name) = crate::pipeline::host_pipeline(self.pipeline as This)
+            .map_or((0, String::new()), |p| (p.pso.as_raw() as usize, p.name.clone()));
+        crate::host::rtstamps::after(&list.list, stamp, kind, pso, &name);
+    }
+
     /// Diagnostics: what kind of dispatch `p` is, for the stamps around it.
     #[cfg(feature = "diagnostics")]
     fn stamp_kind(&self, p: &HostPipeline) -> crate::host::rtstamps::Kind {
@@ -3996,8 +4016,12 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
+                    #[cfg(feature = "diagnostics")]
+                    let stamp = self.draw_stamp(list);
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    #[cfg(feature = "diagnostics")]
+                    self.draw_stamped(list, stamp, crate::host::rtstamps::Kind::Mesh);
                     self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -4532,11 +4556,15 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            #[cfg(feature = "diagnostics")]
+            let stamp = self.draw_stamp(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            self.draw_stamped(list, stamp, crate::host::rtstamps::Kind::Draw);
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4638,11 +4666,15 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            #[cfg(feature = "diagnostics")]
+            let stamp = self.draw_stamp(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            self.draw_stamped(list, stamp, crate::host::rtstamps::Kind::Draw);
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4980,7 +5012,7 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         #[cfg(feature = "diagnostics")]
-        let stamp = if kind == DISPATCH { crate::host::rtstamps::before(&list.list) } else { None };
+        let stamp = if kind == DISPATCH { crate::host::rtstamps::before(&list.list) } else { self.draw_stamp(list) };
         unsafe {
             list.list.ExecuteIndirect(
                 &signature,
@@ -4996,7 +5028,8 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         if stamp.is_some() {
-            crate::host::rtstamps::after(&list.list, stamp, self.stamp_kind(p), p.pso.as_raw() as usize, &p.name);
+            let k = if kind == DISPATCH { self.stamp_kind(p) } else { crate::host::rtstamps::Kind::Indirect };
+            crate::host::rtstamps::after(&list.list, stamp, k, p.pso.as_raw() as usize, &p.name);
         }
         if kind == DISPATCH {
             self.buffers_written();
