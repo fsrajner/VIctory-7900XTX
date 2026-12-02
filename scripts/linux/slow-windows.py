@@ -52,6 +52,12 @@ PATTERNS += [
     ("behind", "writes behind the guards, since the start", r"([\d.]+) DirectStorage writes into physical pages at addresses the\s+title had mapped \(([\d.]+) MB\); ([\d.]+) guarded 64 KiB blocks",
      ["ds_writes_total", "ds_mb_total", "ds_guarded_blocks_total"]),
 ]
+PATTERNS += [
+    ("ahead", "textures uploaded ahead of the lists", r"since the start: ([\d.]+), ([\d.]+) MB",
+     ["tex_uploads_total", "tex_upload_mb_total"]),
+    ("nowait", "texture refreshes that did not wait for title memory", r"per frame \(VICTORY_TEXTURE_NO_WAIT=1\): ([\d.]+) read through the kernel",
+     ["tex_kernel_reads"]),
+]
 COMPILED = [(n, key, re.compile(rx), names) for n, key, rx, names in PATTERNS]
 WAITED = re.compile(r"waited for flights, per frame: ([\d.]+) ms in [\d.]+ waits for (.+?) \+0x")
 
@@ -87,6 +93,15 @@ def main():
     world = next((i for i, s in enumerate(order) if seconds[s].get("draws", 0) >= 500), None)
     if world is None:
         sys.exit("no second with 500+ draws a frame")
+    # Counters "since the start" (`*_total`) become the change since the second before.
+    last = {}
+    for sec in order:
+        row = seconds[sec]
+        for k in [k for k in row if k.endswith("_total")]:
+            v = row.pop(k)
+            if k in last:
+                row[k[: -len("_total")] + "_per_s"] = v - last[k]
+            last[k] = v
     rows = [(s, seconds[s]) for s in order[world + int(skip):] if "ms_frame" in seconds[s]]
     keys = []
     for _, r in rows:
