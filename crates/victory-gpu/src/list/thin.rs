@@ -585,6 +585,8 @@ pub(crate) fn line(frames: f64) {
         s[5] / 1000.0,
         in_order()
     );
+    #[cfg(feature = "diagnostics")]
+    op_line(frames);
     let l: Vec<u64> = LONGEST.iter().map(|s| s.swap(0, Relaxed)).collect();
     tracing::info!(
         "the longest list translated since the last line (VICTORY_THIN): {:.1} ms busy in {} calls; the longest from a list's submission to the end of its translation {:.1} ms; per frame {:.2} lists over 5 ms, {:.2} over 10",
@@ -709,6 +711,66 @@ plain! {
     WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
+}
+
+/// Diagnostics (`VICTORY_THIN_OP_TIMES=1`): per kind of call, the calls our
+/// threads translated, the nanoseconds, those of half a millisecond or more,
+/// and the longest; logged with the frame line ([`op_line`]).
+#[cfg(feature = "diagnostics")]
+static OP_TIMES: [[AtomicU64; 4]; 64] = [const { [const { AtomicU64::new(0) }; 4] }; 64];
+
+#[cfg(feature = "diagnostics")]
+fn op_times_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_OP_TIMES").is_some_and(|v| v == "1"))
+}
+
+#[cfg(feature = "diagnostics")]
+fn op_timed(op: u64, took: std::time::Duration) {
+    let ns = took.as_nanos() as u64;
+    let t = &OP_TIMES[(op as usize).min(63)];
+    t[0].fetch_add(1, Relaxed);
+    t[1].fetch_add(ns, Relaxed);
+    if ns >= 500_000 {
+        t[2].fetch_add(1, Relaxed);
+    }
+    t[3].fetch_max(ns, Relaxed);
+}
+
+/// The calls' names by number ([`Plain`]'s order, then those after it).
+#[cfg(feature = "diagnostics")]
+const OP_NAMES: [&str; 46] = [
+    "topology", "stencil_ref", "depth_bounds", "compute_table", "graphics_table", "compute_constant", "graphics_constant",
+    "compute_view", "graphics_view", "set_pipeline", "draw", "draw_indexed", "dispatch", "dispatch_x", "dispatch_mesh",
+    "dispatch_mesh_x", "copy_buffer", "copy_resource", "copy_resource_x", "copy_memory", "resolve", "resolve_queries",
+    "execute_indirect", "write32", "write64", "wait_value", "wait_value64", "sync", "reset", "close", "upload", "barrier",
+    "barrier_groups", "viewports", "scissors", "blend_factor", "heaps", "compute_constants", "graphics_constants",
+    "index_buffer", "vertex_buffers", "targets", "clear_rtv", "clear_dsv", "copy_texture", "?",
+];
+
+#[cfg(feature = "diagnostics")]
+fn op_line(frames: f64) {
+    if !op_times_on() {
+        return;
+    }
+    let mut all: Vec<(usize, [u64; 4])> =
+        OP_TIMES.iter().enumerate().map(|(i, t)| (i, [0, 1, 2, 3].map(|k| t[k].swap(0, Relaxed)))).filter(|(_, t)| t[0] > 0).collect();
+    all.sort_by_key(|(_, t)| std::cmp::Reverse(t[1]));
+    let parts: Vec<String> = all
+        .iter()
+        .take(10)
+        .map(|(i, t)| {
+            format!(
+                "{} {:.2} ms in {:.0} ({:.2} over 0.5 ms, longest {:.2})",
+                OP_NAMES.get(*i).copied().unwrap_or("?"),
+                t[1] as f64 / 1e6 / frames,
+                t[0] as f64 / frames,
+                t[2] as f64 / frames,
+                t[3] as f64 / 1e6
+            )
+        })
+        .collect();
+    tracing::info!("list calls our threads translated, by kind, per frame (VICTORY_THIN_OP_TIMES): {}", parts.join("; "));
 }
 
 const fn after(n: u64) -> u64 {
@@ -958,8 +1020,18 @@ extern "system" fn copy_texture_region_x(
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    // Diagnostics: the call under way and when it began ([`op_timed`]).
+    #[cfg(feature = "diagnostics")]
+    let mut timing: Option<(u64, std::time::Instant)> = None;
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        #[cfg(feature = "diagnostics")]
+        if op_times_on() {
+            let now = std::time::Instant::now();
+            if let Some((was, at)) = timing.replace((op, now)) {
+                op_timed(was, now.duration_since(at));
+            }
+        }
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
         calls += 1;
@@ -1056,6 +1128,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             }
             _ => {}
         }
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some((was, at)) = timing {
+        op_timed(was, at.elapsed());
     }
     (calls, closed)
 }
