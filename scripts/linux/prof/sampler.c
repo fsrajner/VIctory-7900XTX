@@ -1,5 +1,5 @@
 // Minimal user-space sampling profiler: samples every thread of <pid> via perf_event_open
-// (CPU clock, user only), prints "tid ip" lines. Usage: sampler <pid> <seconds> [hz=499] > out.txt
+// (CPU clock, user only), prints "tid ip" lines (with SAMPLER_TIME=1 "tid ip second"). Usage: sampler <pid> <seconds> [hz=499] > out.txt
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <linux/perf_event.h>
@@ -42,8 +42,14 @@ static void attach(int pid) {
     closedir(d);
 }
 
+// SAMPLER_TIME=1: a third field, the wall clock's second (Unix time) when the sample was
+// read (the rings are read every few milliseconds), to tie samples to the runtime's lines.
+static int with_time = -1;
+
 static long drain(void) {
     long n = 0;
+    if (with_time < 0) { const char *v = getenv("SAMPLER_TIME"); with_time = v && v[0] == '1'; }
+    long now = with_time ? (long)time(NULL) : 0;
     for (int i = 0; i < nt; i++) {
         if (!T[i].mm) continue;
         struct perf_event_mmap_page *h = T[i].mm;
@@ -56,7 +62,9 @@ static long drain(void) {
             for (size_t k = 0; k < eh.size; k++) buf[k] = data[(tail + k) % size];
             if (eh.type == PERF_RECORD_SAMPLE) {
                 uint64_t ip = *(uint64_t *)(buf + 8); uint32_t tid = *(uint32_t *)(buf + 20);
-                printf("%u %lx\n", tid, (unsigned long)ip); n++;
+                if (with_time) printf("%u %lx %ld\n", tid, (unsigned long)ip, now);
+                else printf("%u %lx\n", tid, (unsigned long)ip);
+                n++;
             }
             tail += eh.size;
         }
