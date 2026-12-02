@@ -4080,6 +4080,8 @@ fn late_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
     #[cfg(feature = "diagnostics")]
+    crate::resource::made_line(frames);
+    #[cfg(feature = "diagnostics")]
     crate::predict::log(frames);
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);

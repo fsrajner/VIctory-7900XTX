@@ -62,6 +62,10 @@ PATTERNS += [
     ("longest", "the longest list translated since the last line", r"([\d.]+) ms busy in (\d+) calls; the longest from a list's submission to the end of its translation ([\d.]+) ms; per frame ([\d.]+) lists over 5 ms, ([\d.]+) over 10",
      ["longest_list_ms", "longest_list_calls", "longest_submit_to_done_ms", "lists_over_5ms", "lists_over_10ms"]),
 ]
+PATTERNS += [
+    ("madecopies", "texture host copies made per frame", r"([\d.]+) in ([\d.]+) ms; on list threads ([\d.]+) in ([\d.]+) ms",
+     ["tex_copies_made", "tex_copies_made_ms", "tex_copies_made_list", "tex_copies_made_list_ms"]),
+]
 COMPILED = [(n, key, re.compile(rx), names) for n, key, rx, names in PATTERNS]
 WAITED = re.compile(r"waited for flights, per frame: ([\d.]+) ms in [\d.]+ waits for (.+?) \+0x")
 

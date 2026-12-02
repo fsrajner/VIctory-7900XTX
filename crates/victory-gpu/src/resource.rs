@@ -1630,6 +1630,52 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
+    #[cfg(feature = "diagnostics")]
+    if make && resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        let started = std::time::Instant::now();
+        let made = hosted_now(this, make);
+        if made.is_some() {
+            made_timed(started.elapsed());
+        }
+        return made;
+    }
+    hosted_now(this, make)
+}
+
+/// Diagnostics: texture host copies made since the last line, their
+/// nanoseconds, and of them those made on a list thread of ours
+/// (`victory-list-*`), theirs.
+#[cfg(all(windows, feature = "diagnostics"))]
+static MADE_TIMES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn made_timed(took: std::time::Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ns = took.as_nanos() as u64;
+    MADE_TIMES[0].fetch_add(1, Relaxed);
+    MADE_TIMES[1].fetch_add(ns, Relaxed);
+    if std::thread::current().name().is_some_and(|n| n.starts_with("victory-list")) {
+        MADE_TIMES[2].fetch_add(1, Relaxed);
+        MADE_TIMES[3].fetch_add(ns, Relaxed);
+    }
+}
+
+/// For the frame line: [`MADE_TIMES`] per frame.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn made_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let t: Vec<f64> = MADE_TIMES.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "texture host copies made per frame: {:.1} in {:.2} ms; on list threads {:.1} in {:.2} ms",
+        t[0],
+        t[1] / 1e6,
+        t[2],
+        t[3] / 1e6
+    );
+}
+
+#[cfg(windows)]
+fn hosted_now(this: This, make: bool) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
