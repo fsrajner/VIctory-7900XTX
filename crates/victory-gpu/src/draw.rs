@@ -2114,6 +2114,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        let _preparing = crate::timeline::span("draw: prepared, all of it");
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -2209,6 +2210,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let _binding = crate::timeline::span("bind: all of it");
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -2304,7 +2306,9 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
+            let tabling = crate::timeline::span("bind: tables");
             let made = self.tables(list, &t.tables, &t.host.half_views, compute);
+            tabling.end();
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2327,7 +2331,10 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, t, compute, use_) else {
+                let readying = crate::timeline::span("bind: title memory ready");
+                let ready = self.memory_ready(list, t, compute, use_);
+                readying.end();
+                let Some(ready) = ready else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -4881,6 +4888,7 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
+        let mut stage = crate::timeline::span("indirect: arguments found");
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");
             return false;
@@ -4935,6 +4943,7 @@ impl State {
             }
             self.window = None;
         }
+        stage.next("indirect: clamped");
         // One record without a count: clamped in a batch (`batches`).
         let batch = if !alone && one {
             args.refresh(list, arguments, len);
@@ -5035,12 +5044,14 @@ impl State {
                 (bounded, 0)
             }
         };
+        stage.next("indirect: prepared and bound");
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
+        stage.end();
         if !ran {
             why("prepare failed");
             return false;
