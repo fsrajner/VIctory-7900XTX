@@ -174,6 +174,11 @@ earlier try that kept batches across draws also kept them across barriers, and p
 and went in a cutscene. ~185 batches a frame; ab2 51 → 39 ms (with the order off entirely
 46 → 39), picture clean. The boat cutscene where palms once flickered has not been checked.
 
+Taken from other forks on 2 December: fcompanies' `VICTORY_THIN_BAKE` (decoration bakes
+translated in order, against coloured noise on clothes and faces; on by default, ab2 41 against
+42 ms, picture clean) and MJ26's `VICTORY_BVH_KEEP_REPLACED` (off: 39 against 42 ms here, where
+the ray walk is hardware and ~1 ms).
+
 Measured and not kept the same day: six list threads (no gain), windows above 4 GiB in
 place (`VICTORY_PORT_WINDOWS=1`, worse: 46 → 54 ms).
 
