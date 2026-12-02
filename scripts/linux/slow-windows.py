@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""slow-windows.py <run.log> [skip_s=60] [share=0.2]
+"""slow-windows.py <run.log> [skip_s=60] [share=0.2] [out.json]
 
 What grows in the seconds where the frame rate drops. The runtime writes a set of lines
 about once a second (the frame line, the card's clock, preparing, waits, list threads,
@@ -7,7 +7,8 @@ asking about title memory, ...). This reads them into one row per second, leaves
 first `skip_s` seconds after the first line with 500+ draws a frame (loading), and
 compares the slowest `share` of the seconds with the fastest: each figure's mean in both,
 and the difference, sorted by how much it grew. A table of every second goes beside the
-log as <log>.seconds.tsv.
+log as <log>.seconds.tsv. With `out.json`, the means of every figure in the fastest and
+slowest seconds and over all of them are written there too (for ab-slow.py).
 
 Figures are ms (or counts) a frame, as the lines give them.
 """
@@ -100,6 +101,11 @@ def main():
           f"slowest {n}: {mean(slow, 'ms_frame'):.1f} ms/frame, median {statistics.median(r['ms_frame'] for _, r in rows):.1f}")
     print(f"slowest seconds: {', '.join(s[11:] + f' ({r['ms_frame']:.0f})' for s, r in sorted(slow, key=lambda x: x[0]))}")
     print()
+    if len(sys.argv) > 4:
+        import json
+        with open(sys.argv[4], "w") as out:
+            json.dump({"fast": {k: mean(fast, k) for k in keys}, "slow": {k: mean(slow, k) for k in keys},
+                       "all": {k: mean(rows, k) for k in keys}, "seconds": len(rows)}, out)
     print(f"{'figure':32} {'fast':>9} {'slow':>9} {'grew':>9}")
     diffs = [(k, mean(fast, k), mean(slow, k)) for k in keys if k not in ("fps",)]
     diffs.sort(key=lambda d: d[2] - d[1], reverse=True)
