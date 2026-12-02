@@ -1075,8 +1075,8 @@ impl View {
 /// buffers, however often it moves them).
 /// `VICTORY_VIEW_INLINE=0`: every view is an entry, as before.
 struct Views {
-    /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
+    /// Entries made so far (each in [`ENTRIES`]).
+    len: u32,
     index: std::collections::BTreeMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
@@ -1086,12 +1086,12 @@ struct Views {
     shape_index: std::collections::BTreeMap<Shape, u32>,
 }
 
-/// Read far more often than written: every slot a draw reads through a
-/// table is looked up here, on several recording threads at once in the
-/// world. Readers share it; only a view not seen before (a new table entry
-/// or shape) and a released resource take it alone.
+/// What views are named (the index, the entries naming each resource, the
+/// free ones, the shapes): taken by the title's descriptor writes and its
+/// releases. What a record names is read without it ([`ENTRIES`],
+/// [`SHAPES_AT`]).
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    list: Vec::new(),
+    len: 0,
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
@@ -1099,6 +1099,68 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     shape_index: std::collections::BTreeMap::new(),
 });
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+
+/// Things in chunks made once and never moved, found by their number
+/// without a lock; made by one thread at a time (under [`VIEWS`]'s write
+/// lock).
+struct Chunked<T: 'static> {
+    chunks: [std::sync::atomic::AtomicPtr<T>; CHUNKS],
+}
+
+/// Things a chunk, and chunks ([`Chunked`]): 33 million in all.
+const CHUNK: usize = 4096;
+const CHUNKS: usize = 8192;
+
+impl<T> Chunked<T> {
+    const fn new() -> Self {
+        Chunked { chunks: [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; CHUNKS] }
+    }
+
+    /// Thing `i`, if its chunk was made.
+    #[inline]
+    fn get(&'static self, i: usize) -> Option<&'static T> {
+        let chunk = self.chunks.get(i / CHUNK)?.load(std::sync::atomic::Ordering::Acquire);
+        // SAFETY: a chunk of CHUNK things, made once and never freed.
+        (!chunk.is_null()).then(|| unsafe { &*chunk.add(i % CHUNK) })
+    }
+
+    /// Thing `i`, its chunk made with `new` if there is none (one thread at
+    /// a time); `None` past the last chunk.
+    fn make(&'static self, i: usize, new: impl Fn() -> T) -> Option<&'static T> {
+        let at = self.chunks.get(i / CHUNK)?;
+        if at.load(std::sync::atomic::Ordering::Acquire).is_null() {
+            let chunk: Box<[T]> = (0..CHUNK).map(|_| new()).collect();
+            at.store(Box::leak(chunk).as_mut_ptr(), std::sync::atomic::Ordering::Release);
+        }
+        self.get(i)
+    }
+}
+
+/// Each table entry's view and generation ([`Views`]), each behind a lock of
+/// its own: a list thread that reads what a record names waits only for a
+/// write of that very entry, never for the title making other views. With
+/// one lock over all of them (the table's), the title's writes of new views
+/// while a scene streams in held up the list threads' reads (and these the
+/// writes) for ~110 ms over 8 slow frames (timeline 2026-12-02).
+/// Generation 0 is no entry's: a slot not made yet names nothing.
+static ENTRIES: Chunked<std::sync::RwLock<(View, u32)>> = Chunked::new();
+
+/// The shapes of placed views by number, each set once ([`Views::shape`]).
+static SHAPES_AT: Chunked<std::sync::OnceLock<Shape>> = Chunked::new();
+
+fn new_entry() -> std::sync::RwLock<(View, u32)> {
+    std::sync::RwLock::new((View::Constant(0, 0), 0))
+}
+
+/// Entry `i`'s view and generation, if it was made.
+fn entry_at(i: u32) -> Option<(View, u32)> {
+    ENTRIES.get(i as usize).map(|e| e.read().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// Entry `i`'s generation (0: not made).
+fn generation_of(i: u32) -> u32 {
+    ENTRIES.get(i as usize).map_or(0, |e| e.read().unwrap_or_else(|e| e.into_inner()).1)
+}
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -1200,16 +1262,18 @@ impl Views {
             return None;
         }
         let at = self.shapes.len() as u32;
+        let _ = SHAPES_AT.make(at as usize, std::sync::OnceLock::new)?.set(shape);
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
         Some(at)
     }
 
-    /// The view of placed memory [`placed_words`] named.
-    fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
+    /// The view of placed memory [`placed_words`] named (no lock: the
+    /// shapes are set once, [`SHAPES_AT`]).
+    fn placed_of(i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
         let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        let &(unordered, resource, rest) = SHAPES_AT.get((payload >> PLACED_ADDRESS_BITS) as usize)?.get()?;
         let mut desc = [0u32; 16];
         desc[..10].copy_from_slice(&rest[..10]);
         (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
@@ -1220,7 +1284,7 @@ impl Views {
     /// The record words of `view` as a table entry, if it has one.
     fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
         let &i = self.index.get(view)?;
-        Some([i, self.list[i as usize].1])
+        Some([i, generation_of(i)])
     }
 
     /// The record words of `view` as a table entry: its entry (a new or a
@@ -1231,12 +1295,21 @@ impl Views {
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
-                        self.list[i as usize].0 = view.clone();
+                        if let Some(e) = ENTRIES.get(i as usize) {
+                            e.write().unwrap_or_else(|e| e.into_inner()).0 = view.clone();
+                        }
                         i
                     }
                     None => {
-                        self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
+                        let i = self.len;
+                        let Some(e) = ENTRIES.make(i as usize, new_entry) else {
+                            static ONCE: std::sync::Once = std::sync::Once::new();
+                            ONCE.call_once(|| tracing::warn!("the table of views is full: new views name nothing"));
+                            return [i, 0];
+                        };
+                        *e.write().unwrap_or_else(|e| e.into_inner()) = (view.clone(), 1);
+                        self.len += 1;
+                        i
                     }
                 };
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
@@ -1246,7 +1319,7 @@ impl Views {
                 i
             }
         };
-        [i, self.list[i as usize].1]
+        [i, generation_of(i)]
     }
 }
 
@@ -1307,7 +1380,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
-    for (view, _) in &views.list {
+    for (view, _) in (0..views.len).filter_map(entry_at) {
         match view {
             View::Constant(..) => constants += 1,
             View::Placed(..) => placed += 1,
@@ -1315,9 +1388,9 @@ pub(crate) fn views_kept() -> [u64; 8] {
         }
     }
     [
-        views.list.len() as u64,
+        u64::from(views.len),
         views.free.len() as u64,
-        views.list.capacity() as u64 * each
+        u64::from(views.len).next_multiple_of(CHUNK as u64) * (each + 8)
             + views.index.len() as u64 * each * 3 / 2
             + views.shapes.capacity() as u64 * shape
             + views.shape_index.len() as u64 * shape * 3 / 2,
@@ -1466,7 +1539,8 @@ pub(crate) fn forget(resource: usize) {
         return;
     };
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let Some(entry) = ENTRIES.get(i as usize) else { continue };
+        let (view, generation) = entry.read().unwrap_or_else(|e| e.into_inner()).clone();
         // Entries freed through a view's other resource may hold another
         // view by now.
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
@@ -1474,7 +1548,7 @@ pub(crate) fn forget(resource: usize) {
         }
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        entry.write().unwrap_or_else(|e| e.into_inner()).1 = ((generation + 1) & GENERATIONS).max(1);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1486,12 +1560,11 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = views_read();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            let entry = ENTRIES.get(i as usize)?.read().unwrap_or_else(|e| e.into_inner());
+            (entry.1 == generation).then(|| entry.0.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => Views::placed_of(i, generation),
         _ => None,
     }
 }
@@ -2049,7 +2122,7 @@ mod tests {
             View::Placed(_, r, _) => *r == resource,
             _ => false,
         };
-        let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
+        let entries = || (0..VIEWS.read().unwrap().len).filter_map(entry_at).filter(|(v, _)| mine(v)).count();
         let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
