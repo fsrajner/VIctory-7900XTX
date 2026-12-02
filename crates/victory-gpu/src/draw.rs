@@ -4413,10 +4413,12 @@ impl State {
                 host.dynamic_word(index, crate::descriptor::view(table + u64::from(k) * 32).as_ref());
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
+                let listing = crate::timeline::span("tables: a view this list made before");
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
+                    listing.end();
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
@@ -4453,7 +4455,9 @@ impl State {
                     }
                     continue;
                 }
+                listing.end();
                 let used = group.entry(k);
+                let _making = crate::timeline::span("tables: a view made");
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         // Renderer port 5: title memory in place is the
@@ -5322,6 +5326,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+        let _refreshing = crate::timeline::span("readable: a buffer's range");
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
@@ -5357,6 +5362,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
                     _ => 0,
                 };
+                let _uploading = crate::timeline::span("readable: a texture brought up to date");
                 crate::texture::upload_from(list, *resource as This, first);
             }
             // A depth texture shaders also write: what they wrote, first.

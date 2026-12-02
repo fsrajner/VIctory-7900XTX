@@ -1085,7 +1085,9 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
+    let locking = crate::timeline::span("memory: waiting for its lock");
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    locking.end();
     if guard.is_none() {
         *guard = Memory::new();
     }

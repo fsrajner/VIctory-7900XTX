@@ -836,7 +836,7 @@ fn op_line(frames: f64) {
         by.sort_by_key(|&(_, (us, _))| std::cmp::Reverse(us));
         let by: Vec<String> = by
             .iter()
-            .take(10)
+            .take(18)
             .map(|&(name, (us, n))| format!("{name} {:.2} ms in {:.1}", us as f64 / 1000.0 / frames, n as f64 / frames))
             .collect();
         tracing::info!(
