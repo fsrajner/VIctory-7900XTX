@@ -3283,6 +3283,27 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
     *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Of the placed texture at `address` with the description `desc`, if its
+/// resource and host copy are made (neither is made here): the resource,
+/// its host copy's texture (as a raw pointer), the title level the copy's
+/// level 0 is, and the one a view from level `first` needs
+/// (`crate::descriptor::host::HostHeap::texture_slots_stuck`).
+#[cfg(windows)]
+pub(crate) fn held_copy_at(address: u64, desc: &[u32; 14], first: u32) -> Option<(This, usize, u32, u32)> {
+    use windows::core::Interface;
+    let mut key = *desc;
+    key[1] = 0;
+    key[13] = 0;
+    let this = {
+        let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+        *map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))? as This
+    };
+    let r = resource(this);
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let (host, _) = made.as_ref()?;
+    Some((this, host.texture.as_raw() as usize, host.base, base_level(&r.desc, first)))
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]

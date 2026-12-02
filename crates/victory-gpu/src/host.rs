@@ -10070,6 +10070,13 @@ impl Meter {
                          (one a second), {older} found, {stuck} of them a second later too ({}), the most at one look {most}",
                         if crate::descriptor::host::stuck_views() { "made due again" } else { "VICTORY_STUCK_VIEWS=0: only counted" }
                     );
+                    let [replaced, replaced_again, clamped, clamped_again, heaps] =
+                        [0, 1, 2, 3, 4].map(|i| crate::descriptor::host::STALE_COPY[i].load(Ordering::Relaxed));
+                    tracing::info!(
+                        "slots showing the title's view of a stale host copy, since the start: {replaced} found showing a replaced copy \
+                         ({replaced_again} a second later too), {clamped} a copy without the view's first level ({clamped_again} a \
+                         second later too); {heaps} view heaps looked at"
+                    );
                     tracing::info!(
                         "textures from the first level viewed (VICTORY_HELD_LEVELS=0: whole), since the start: {copies} host copies of the \
                          levels viewed alone ({} MB on the card, {} MB of title memory whole), {grown} replaced by one with more levels, \

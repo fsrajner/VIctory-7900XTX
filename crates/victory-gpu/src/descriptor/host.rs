@@ -552,6 +552,15 @@ pub(crate) fn flip_now() {
 /// later too (made due again), the most at one look.
 pub(crate) static STUCK: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// [`HostHeap::texture_slots_stuck`] since the start, of slots that show the
+/// title's view of the moment: found showing a host copy that is not the
+/// texture's current one, of them so a second later too (made again);
+/// found showing a host copy without the level the view starts at (its
+/// first level clamped up: a blurred texture), of them so a second later
+/// too (the texture asked for that level, the slot made again); the view
+/// heaps looked at.
+pub(crate) static STALE_COPY: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 /// Whether [`HostHeap::texture_slots_stuck`] makes the slots it finds due
 /// (`VICTORY_STUCK_VIEWS=0`: only counted).
 pub(crate) fn stuck_views() -> bool {
@@ -2333,11 +2342,32 @@ impl HostHeap {
             std::sync::LazyLock::new(Default::default);
         let own = std::ptr::from_ref(self) as usize;
         let mut found = Vec::new();
+        // Slots that show the title's view, but of a host copy that is not
+        // the texture's own now (a replaced one), or that lacks the level
+        // the view starts at: (slot, key, which: 0 replaced / 1 clamped,
+        // resource, first, details).
+        let mut stale = Vec::new();
         for slot in slots {
             let Some(at) = handle(slot) else { continue };
             let key = record_key(at);
             let Some(shown) = self.made.get(slot) else { continue };
-            if key == 0 || shown == 0 || shown == key {
+            if key != 0 && shown == key {
+                if let Some(View::Placed(false, resource, wants)) = view_at(key as u32, (key >> 32) as u32) {
+                    let first = crate::resource::first_mip(&wants);
+                    let address = u64::from(wants[10]) | u64::from(wants[11]) << 32;
+                    if let Some((this, copy, base, needs)) = crate::resource::held_copy_at(address, &resource, first) {
+                        use windows::core::Interface;
+                        let kept = self.kept_in(slot).map(|k| k.as_raw() as usize);
+                        if base > needs {
+                            stale.push((slot, key, 1usize, this, first, base, needs, address, resource[4]));
+                        } else if kept.is_some_and(|k| k != copy) {
+                            stale.push((slot, key, 0usize, this, first, base, needs, address, resource[4]));
+                        }
+                    }
+                }
+                continue;
+            }
+            if key == 0 || shown == 0 {
                 continue;
             }
             let (Some(old), Some(new)) = (view_at(shown as u32, (shown >> 32) as u32), view_at(key as u32, (key >> 32) as u32)) else {
@@ -2397,7 +2427,73 @@ impl HostHeap {
                 textures.changed(slot, frame, frame + 1);
             }
         }
-        stuck.len()
+        // The same for slots that show the title's view of a replaced or
+        // too small host copy: the texture is asked for the level, and the
+        // slot is made again from its view (a slot whose view did not
+        // change is otherwise left as it is).
+        static STALE_SEEN: std::sync::LazyLock<Mutex<std::collections::HashMap<(usize, u32), u64>>> =
+            std::sync::LazyLock::new(Default::default);
+        static HEAPS: std::sync::LazyLock<Mutex<std::collections::HashSet<usize>>> = std::sync::LazyLock::new(Default::default);
+        {
+            let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            heaps.insert(own);
+            STALE_COPY[4].store(heaps.len() as u64, Relaxed);
+        }
+        let mut again = Vec::new();
+        {
+            let mut seen = STALE_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next_seen = std::collections::HashMap::new();
+            for item in &stale {
+                let (slot, key, which) = (item.0, item.1, item.2);
+                STALE_COPY[which * 2].fetch_add(1, Relaxed);
+                if seen.get(&(own, slot)) == Some(&key) {
+                    STALE_COPY[which * 2 + 1].fetch_add(1, Relaxed);
+                    again.push(*item);
+                }
+                next_seen.insert((own, slot), key);
+            }
+            seen.retain(|&(heap, _), _| heap != own);
+            seen.extend(next_seen);
+        }
+        static STALE_SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        for &(slot, key, which, this, first, base, needs, address, width) in &again {
+            if STALE_SAID.fetch_add(1, Relaxed) < 24 {
+                let (due, held) = {
+                    let q = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                    (q.slots.get(&slot).map(|w| (w.due, w.looks)), q.held.contains_key(&slot))
+                };
+                tracing::info!(
+                    slot,
+                    held,
+                    address = format_args!("{address:#x}"),
+                    width,
+                    view_from = first,
+                    copy_base = base,
+                    needs_base = needs,
+                    ?due,
+                    frame,
+                    "a slot shows the title's view of its placed texture, but {} a second later (VICTORY_STUCK_VIEWS)",
+                    if which == 0 { "of a host copy that is not the texture's own any more" } else { "of a host copy without that level" }
+                );
+            }
+            if !stuck_views() {
+                continue;
+            }
+            if which == 1 {
+                crate::resource::want_level(this, first);
+            }
+            let _made = self.made.lock(slot);
+            if self.made.get(slot) != Some(key) {
+                continue;
+            }
+            if let Some(view) = view_at(key as u32, (key >> 32) as u32)
+                && let Some(kept) = make(&view, self.at(slot))
+            {
+                self.put(slot);
+                self.keep(slot, kept);
+            }
+        }
+        stuck.len() + again.len()
     }
 
     /// Takes the ranges of title memory written behind the guards' back
