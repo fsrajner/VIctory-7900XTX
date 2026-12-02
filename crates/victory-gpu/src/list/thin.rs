@@ -314,7 +314,17 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// Microseconds of translating it, and its calls, so far.
+    busy_us: AtomicU64,
+    calls: AtomicU64,
+    /// When the title submitted it (for the wait from there to the end).
+    submitted_at: Mutex<Option<std::time::Instant>>,
 }
+
+/// Since the last line: the longest translation of one list (microseconds)
+/// and its calls, the longest time from a list's submission to the end of its
+/// translation (microseconds), lists that took over 5 ms, and over 10.
+static LONGEST: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 #[derive(Default)]
 struct Inner {
@@ -344,6 +354,9 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            busy_us: AtomicU64::new(0),
+            calls: AtomicU64::new(0),
+            submitted_at: Mutex::new(None),
         }
     }
 
@@ -418,8 +431,11 @@ impl Recording {
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
+        let us = began.elapsed().as_micros() as u64;
         STATS[0].fetch_add(calls, Relaxed);
-        STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        STATS[1].fetch_add(us, Relaxed);
+        self.busy_us.fetch_add(us, Relaxed);
+        self.calls.fetch_add(calls, Relaxed);
         closed
     }
 
@@ -439,6 +455,19 @@ impl Recording {
             self.done.store(true, Release);
             self.moved.notify_all();
             drop(inner);
+            let busy = self.busy_us.load(Relaxed);
+            if busy > LONGEST[0].fetch_max(busy, Relaxed) {
+                LONGEST[1].store(self.calls.load(Relaxed), Relaxed);
+            }
+            if let Some(at) = *held(&self.submitted_at) {
+                LONGEST[2].fetch_max(at.elapsed().as_micros() as u64, Relaxed);
+            }
+            if busy > 5_000 {
+                LONGEST[3].fetch_add(1, Relaxed);
+            }
+            if busy > 10_000 {
+                LONGEST[4].fetch_add(1, Relaxed);
+            }
             give_back(kept);
             STATS[2].fetch_add(1, Relaxed);
             // (Not in the tests, which have no line.)
@@ -530,6 +559,9 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
             front.submitted = true;
+            if let Some(r) = &front.recording {
+                *held(&r.submitted_at) = Some(std::time::Instant::now());
+            }
             front.recording.clone()
         })
         .collect()
@@ -552,6 +584,15 @@ pub(crate) fn line(frames: f64) {
         s[4] * frames,
         s[5] / 1000.0,
         in_order()
+    );
+    let l: Vec<u64> = LONGEST.iter().map(|s| s.swap(0, Relaxed)).collect();
+    tracing::info!(
+        "the longest list translated since the last line (VICTORY_THIN): {:.1} ms busy in {} calls; the longest from a list's submission to the end of its translation {:.1} ms; per frame {:.2} lists over 5 ms, {:.2} over 10",
+        l[0] as f64 / 1000.0,
+        l[1],
+        l[2] as f64 / 1000.0,
+        l[3] as f64 / frames,
+        l[4] as f64 / frames,
     );
 }
 

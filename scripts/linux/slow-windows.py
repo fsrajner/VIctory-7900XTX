@@ -58,6 +58,10 @@ PATTERNS += [
     ("nowait", "texture refreshes that did not wait for title memory", r"per frame \(VICTORY_TEXTURE_NO_WAIT=1\): ([\d.]+) read through the kernel",
      ["tex_kernel_reads"]),
 ]
+PATTERNS += [
+    ("longest", "the longest list translated since the last line", r"([\d.]+) ms busy in (\d+) calls; the longest from a list's submission to the end of its translation ([\d.]+) ms; per frame ([\d.]+) lists over 5 ms, ([\d.]+) over 10",
+     ["longest_list_ms", "longest_list_calls", "longest_submit_to_done_ms", "lists_over_5ms", "lists_over_10ms"]),
+]
 COMPILED = [(n, key, re.compile(rx), names) for n, key, rx, names in PATTERNS]
 WAITED = re.compile(r"waited for flights, per frame: ([\d.]+) ms in [\d.]+ waits for (.+?) \+0x")
 
