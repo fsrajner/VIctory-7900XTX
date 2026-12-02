@@ -4,6 +4,7 @@
 # leállítja a játékot. Nem kell a gép előtt ülni.
 #
 # Használat: ./bench.sh [N=10] [max_s=420]   (a játékmenet első 8 frame-je bemelegítés)
+#   BENCH_AFTER_A=120: az első A-nyomás után ennyi s-mal leáll (a max_s mellett).
 #   Környezet: VICTORY_* stb. átmegy (A/B mérésekhez, pl. VICTORY_VIEW_SKIP_WATCH=0 ./bench.sh)
 #   Az első futáskor a mostani mentésekből készül a pillanatkép: DexNomRuntime/bench-state.
 #
@@ -157,6 +158,9 @@ while kill -0 "$launcher" 2>/dev/null; do
         stall_sample; break
     fi
     (( now - start >= MAX )) && break
+    if [[ -n $first_press && -n ${BENCH_AFTER_A:-} ]] && (( now - start >= first_press + BENCH_AFTER_A )); then
+        why="$BENCH_AFTER_A s telt el az első A-nyomás óta"; break
+    fi
 done
 pkill -f 'victory\.exe run' 2>/dev/null; sleep 3
 kill "$launcher" 2>/dev/null; wait "$launcher" 2>/dev/null

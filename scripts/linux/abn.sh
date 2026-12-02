@@ -13,6 +13,9 @@ while getopts "r:k:" o; do case $o in r) RUNS=$OPTARG ;; k) K=$OPTARG ;; *) exit
 shift $((OPTIND - 1))
 SPECS=("$@")
 SECS=${AB_SECS:-300}
+# Alapból az első A-nyomás után 120 s-ig mér (AB_AFTER_A=0: csak az AB_SECS számít).
+export BENCH_AFTER_A=${AB_AFTER_A:-120}
+[[ $BENCH_AFTER_A == 0 ]] && unset BENCH_AFTER_A
 SW="$ROOT/VIctory/scripts/linux/slow-windows.py"
 export BENCH_TITLE_DIR="$ROOT/DexNomRuntime/data-port/7952987A" BENCH_SNAP="$ROOT/DexNomRuntime/bench-state-port"
 LOGS="$ROOT/DexNomRuntime/logs/abn-last-logs.txt"
