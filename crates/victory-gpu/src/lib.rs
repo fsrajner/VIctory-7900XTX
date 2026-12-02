@@ -17,6 +17,7 @@
 
 #[cfg(windows)]
 mod ambient;
+mod heap;
 #[cfg(windows)]
 mod wine;
 #[cfg(windows)]
