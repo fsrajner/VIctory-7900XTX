@@ -542,6 +542,18 @@ pub(crate) fn flip_now() {
     let _ = super::with_view_heap(HostHeap::texture_slots_flip);
 }
 
+/// [`HostHeap::texture_slots_stuck`] since the start: looks, slots found
+/// showing an older view from a smaller level, of them found so a second
+/// later too (made due again), the most at one look.
+pub(crate) static STUCK: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether [`HostHeap::texture_slots_stuck`] makes the slots it finds due
+/// (`VICTORY_STUCK_VIEWS=0`: only counted).
+pub(crate) fn stuck_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STUCK_VIEWS").is_none_or(|v| v != "0"))
+}
+
 /// Since the start: slots made from their new view after its upload had run,
 /// and those the title had written again by then.
 pub(crate) static FLIPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -2207,6 +2219,98 @@ impl HostHeap {
             textures.changed(slot, frame, frame + 1);
         }
         slots.len()
+    }
+
+    /// Slots that show an older view of the placed texture their record
+    /// views now from a larger level (the title wrote its view again with
+    /// more levels as they streamed in) and still did a second later: they
+    /// show the smaller levels for good unless made again. Looked for once a
+    /// second; such slots are made due (`VICTORY_STUCK_VIEWS=0`: only
+    /// counted), and the texture pass takes them as any other
+    /// ([`HostHeap::texture_slot_shows_other`]). `handle`: the title's
+    /// descriptor of a slot.
+    pub(crate) fn texture_slots_stuck(&self, frame: u64, handle: impl Fn(u32) -> Option<u64>) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sampler {
+            return 0;
+        }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        let next = NEXT.load(Relaxed);
+        if now < next || NEXT.compare_exchange(next, now + 1000, Relaxed, Relaxed).is_err() {
+            return 0;
+        }
+        let slots: Vec<u32> = self.placed.lock().unwrap_or_else(|e| e.into_inner()).by_slot.keys().copied().collect();
+        // Slot -> the record it was found behind on, at the last look.
+        static SEEN: std::sync::LazyLock<Mutex<std::collections::HashMap<(usize, u32), u64>>> =
+            std::sync::LazyLock::new(Default::default);
+        let own = std::ptr::from_ref(self) as usize;
+        let mut found = Vec::new();
+        for slot in slots {
+            let Some(at) = handle(slot) else { continue };
+            let key = record_key(at);
+            let Some(shown) = self.made.get(slot) else { continue };
+            if key == 0 || shown == 0 || shown == key {
+                continue;
+            }
+            let (Some(old), Some(new)) = (view_at(shown as u32, (shown >> 32) as u32), view_at(key as u32, (key >> 32) as u32)) else {
+                continue;
+            };
+            let (View::Placed(false, resource, was), View::Placed(false, _, wants)) = (&old, &new) else {
+                continue;
+            };
+            if !same_placed_texture(&old, &new) {
+                continue;
+            }
+            let (was, wants, address, width) =
+                (crate::resource::first_mip(was), crate::resource::first_mip(wants), u64::from(wants[10]) | u64::from(wants[11]) << 32, resource[4]);
+            if wants < was {
+                found.push((slot, key, was, wants, address, width));
+            }
+        }
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stuck = Vec::new();
+        let mut next_seen = std::collections::HashMap::new();
+        for &(slot, key, ..) in &found {
+            if seen.get(&(own, slot)) == Some(&key) {
+                stuck.push(slot);
+            }
+            next_seen.insert((own, slot), key);
+        }
+        seen.retain(|&(heap, _), _| heap != own);
+        seen.extend(next_seen);
+        drop(seen);
+        STUCK[0].fetch_add(1, Relaxed);
+        STUCK[1].fetch_add(found.len() as u64, Relaxed);
+        STUCK[2].fetch_add(stuck.len() as u64, Relaxed);
+        STUCK[3].fetch_max(stuck.len() as u64, Relaxed);
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        for &(slot, _, was, wants, address, width) in found.iter().filter(|f| stuck.contains(&f.0)) {
+            if SAID.fetch_add(1, Relaxed) < 24 {
+                let (due, held) = {
+                    let q = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                    (q.slots.get(&slot).map(|w| (w.due, w.looks)), q.held.contains_key(&slot))
+                };
+                tracing::info!(
+                    slot,
+                    held,
+                    address = format_args!("{address:#x}"),
+                    width,
+                    shows_from = was,
+                    record_from = wants,
+                    ?due,
+                    frame,
+                    "a slot still shows an older view of its placed texture from a smaller level a second later (VICTORY_STUCK_VIEWS)"
+                );
+            }
+        }
+        if !stuck.is_empty() && stuck_views() {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for &slot in &stuck {
+                textures.changed(slot, frame, frame + 1);
+            }
+        }
+        stuck.len()
     }
 
     /// Takes the ranges of title memory written behind the guards' back

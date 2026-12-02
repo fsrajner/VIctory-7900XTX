@@ -10043,6 +10043,12 @@ impl Meter {
                 if crate::resource::held_only() {
                     let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                     let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
+                    let [looks, older, stuck, most] = [0, 1, 2, 3].map(|i| crate::descriptor::host::STUCK[i].load(Ordering::Relaxed));
+                    tracing::info!(
+                        "slots showing an older view of their placed texture from a smaller level, since the start: {looks} looks \
+                         (one a second), {older} found, {stuck} of them a second later too ({}), the most at one look {most}",
+                        if crate::descriptor::host::stuck_views() { "made due again" } else { "VICTORY_STUCK_VIEWS=0: only counted" }
+                    );
                     tracing::info!(
                         "textures from the first level viewed (VICTORY_HELD_LEVELS=0: whole), since the start: {copies} host copies of the \
                          levels viewed alone ({} MB on the card, {} MB of title memory whole), {grown} replaced by one with more levels, \
