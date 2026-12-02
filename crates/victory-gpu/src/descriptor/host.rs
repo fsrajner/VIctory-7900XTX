@@ -1938,6 +1938,37 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     unsafe { host.device.CreateSampler(&desc, at) };
 }
 
+/// The first of `n` free slots in a row in `taken[from..to]`. Eight taken
+/// slots in a row are passed over at once: the search runs under the
+/// heap's lock, which every list thread making a table waits for (1.6 to
+/// 3.9 ms of searching a frame in slow seconds, timeline 2026-12-02).
+fn free_run(taken: &[bool], from: usize, to: usize, n: usize) -> Option<usize> {
+    const ALL_TAKEN: u64 = 0x0101_0101_0101_0101;
+    let to = to.min(taken.len());
+    // SAFETY: a bool is a byte, 0 or 1.
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(taken.as_ptr().cast(), taken.len()) };
+    let (mut at, mut run) = (from, 0);
+    while at < to {
+        if run == 0 && at + 8 <= to {
+            let word = u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]));
+            if word == ALL_TAKEN {
+                at += 8;
+                continue;
+            }
+        }
+        if taken[at] {
+            run = 0;
+        } else {
+            run += 1;
+            if run == n {
+                return Some(at + 1 - n);
+            }
+        }
+        at += 1;
+    }
+    None
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -1959,22 +1990,12 @@ impl HostHeap {
         let cursor = *next as usize;
         let end = self.dynamic as usize;
         let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        // (A run cannot wrap past the end: two searches.)
+        let found = if enough {
+            free_run(taken, cursor, end, n).or_else(|| free_run(taken, 0, second_end, n))
+        } else {
+            None
+        };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -5425,6 +5446,22 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn free_runs_are_found_past_taken_words() {
+        let mut taken = vec![true; 100];
+        taken[37..41].fill(false);
+        taken[70..73].fill(false);
+        assert_eq!(super::free_run(&taken, 0, 100, 3), Some(37));
+        assert_eq!(super::free_run(&taken, 38, 100, 3), Some(38));
+        assert_eq!(super::free_run(&taken, 0, 100, 5), None);
+        assert_eq!(super::free_run(&taken, 41, 100, 3), Some(70));
+        assert_eq!(super::free_run(&taken, 41, 72, 3), None);
+        assert_eq!(super::free_run(&taken, 0, 100, 1), Some(37));
+        let free = vec![false; 20];
+        assert_eq!(super::free_run(&free, 5, 20, 15), Some(5));
+        assert_eq!(super::free_run(&free, 6, 20, 15), None);
+    }
+
     use super::*;
 
     /// Every host sampler heap backs all 2,048 hardware descriptors and
