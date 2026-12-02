@@ -317,6 +317,10 @@ pub(crate) struct Recording {
     /// Microseconds of translating it, and its calls, so far.
     busy_us: AtomicU64,
     calls: AtomicU64,
+    /// Of that, in calls of a millisecond or more: microseconds, calls
+    /// (diagnostics, `VICTORY_THIN_OP_TIMES=1`).
+    long_us: AtomicU64,
+    long_calls: AtomicU64,
     /// When the title submitted it (for the wait from there to the end).
     submitted_at: Mutex<Option<std::time::Instant>>,
 }
@@ -324,7 +328,9 @@ pub(crate) struct Recording {
 /// Since the last line: the longest translation of one list (microseconds)
 /// and its calls, the longest time from a list's submission to the end of its
 /// translation (microseconds), lists that took over 5 ms, and over 10.
-static LONGEST: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Then of that longest one, the microseconds in calls of a millisecond or
+/// more and those calls (diagnostics).
+static LONGEST: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 #[derive(Default)]
 struct Inner {
@@ -356,6 +362,8 @@ impl Recording {
             abandoned: AtomicBool::new(false),
             busy_us: AtomicU64::new(0),
             calls: AtomicU64::new(0),
+            long_us: AtomicU64::new(0),
+            long_calls: AtomicU64::new(0),
             submitted_at: Mutex::new(None),
         }
     }
@@ -427,8 +435,16 @@ impl Recording {
     /// [`translate`] of a stream, counted; whether it closed the list.
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
         let began = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        LONG_HERE.set((0, 0));
         #[cfg(not(test))]
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
+        #[cfg(feature = "diagnostics")]
+        {
+            let (us, n) = LONG_HERE.get();
+            self.long_us.fetch_add(us, Relaxed);
+            self.long_calls.fetch_add(n, Relaxed);
+        }
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
         let us = began.elapsed().as_micros() as u64;
@@ -458,6 +474,8 @@ impl Recording {
             let busy = self.busy_us.load(Relaxed);
             if busy > LONGEST[0].fetch_max(busy, Relaxed) {
                 LONGEST[1].store(self.calls.load(Relaxed), Relaxed);
+                LONGEST[5].store(self.long_us.load(Relaxed), Relaxed);
+                LONGEST[6].store(self.long_calls.load(Relaxed), Relaxed);
             }
             if let Some(at) = *held(&self.submitted_at) {
                 LONGEST[2].fetch_max(at.elapsed().as_micros() as u64, Relaxed);
@@ -589,12 +607,14 @@ pub(crate) fn line(frames: f64) {
     op_line(frames);
     let l: Vec<u64> = LONGEST.iter().map(|s| s.swap(0, Relaxed)).collect();
     tracing::info!(
-        "the longest list translated since the last line (VICTORY_THIN): {:.1} ms busy in {} calls; the longest from a list's submission to the end of its translation {:.1} ms; per frame {:.2} lists over 5 ms, {:.2} over 10",
+        "the longest list translated since the last line (VICTORY_THIN): {:.1} ms busy in {} calls; the longest from a list's submission to the end of its translation {:.1} ms; per frame {:.2} lists over 5 ms, {:.2} over 10; of the longest {:.1} ms in {} calls of a millisecond or more (VICTORY_THIN_OP_TIMES)",
         l[0] as f64 / 1000.0,
         l[1],
         l[2] as f64 / 1000.0,
         l[3] as f64 / frames,
         l[4] as f64 / frames,
+        l[5] as f64 / 1000.0,
+        l[6],
     );
 }
 
@@ -728,6 +748,23 @@ fn op_times_on() -> bool {
 #[cfg(feature = "diagnostics")]
 fn op_timed(op: u64, took: std::time::Duration) {
     let ns = took.as_nanos() as u64;
+    // What a long call spent its time in ([`LONG`]).
+    let mut spans = Vec::new();
+    let outer = crate::timeline::ledger_take(&mut spans);
+    if ns >= LONG_NS {
+        let us = ns / 1000;
+        LONG_HERE.set((LONG_HERE.get().0 + us, LONG_HERE.get().1 + 1));
+        let mut long = held(&LONG);
+        long.calls += 1;
+        long.us += us;
+        long.spans_us += outer.min(us);
+        *long.ops.entry(op).or_default() += us;
+        for (name, t) in spans {
+            let e = long.by.entry(name).or_default();
+            e.0 += t;
+            e.1 += 1;
+        }
+    }
     let t = &OP_TIMES[(op as usize).min(63)];
     t[0].fetch_add(1, Relaxed);
     t[1].fetch_add(ns, Relaxed);
@@ -748,10 +785,68 @@ const OP_NAMES: [&str; 46] = [
     "index_buffer", "vertex_buffers", "targets", "clear_rtv", "clear_dsv", "copy_texture", "?",
 ];
 
+/// Calls of a millisecond or more ([`op_timed`]).
+#[cfg(feature = "diagnostics")]
+const LONG_NS: u64 = 1_000_000;
+
+/// Diagnostics (`VICTORY_THIN_OP_TIMES=1`), since the last line: the calls our
+/// threads took a millisecond or more to translate, their microseconds, of
+/// them inside spans of ours (`crate::timeline::span`, the outermost), per
+/// kind of call, and per span (microseconds, calls it was in).
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct Long {
+    calls: u64,
+    us: u64,
+    spans_us: u64,
+    ops: std::collections::BTreeMap<u64, u64>,
+    by: std::collections::BTreeMap<&'static str, (u64, u64)>,
+}
+
+#[cfg(feature = "diagnostics")]
+static LONG: Mutex<Long> = Mutex::new(Long {
+    calls: 0,
+    us: 0,
+    spans_us: 0,
+    ops: std::collections::BTreeMap::new(),
+    by: std::collections::BTreeMap::new(),
+});
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// The long calls of the stream being translated here: microseconds, calls.
+    static LONG_HERE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 #[cfg(feature = "diagnostics")]
 fn op_line(frames: f64) {
     if !op_times_on() {
         return;
+    }
+    {
+        let long = std::mem::take(&mut *held(&LONG));
+        let mut ops: Vec<(u64, u64)> = long.ops.into_iter().collect();
+        ops.sort_by_key(|&(_, us)| std::cmp::Reverse(us));
+        let ops: Vec<String> = ops
+            .iter()
+            .take(5)
+            .map(|&(op, us)| format!("{} {:.2}", OP_NAMES.get(op as usize).copied().unwrap_or("?"), us as f64 / 1000.0 / frames))
+            .collect();
+        let mut by: Vec<(&str, (u64, u64))> = long.by.into_iter().collect();
+        by.sort_by_key(|&(_, (us, _))| std::cmp::Reverse(us));
+        let by: Vec<String> = by
+            .iter()
+            .take(10)
+            .map(|&(name, (us, n))| format!("{name} {:.2} ms in {:.1}", us as f64 / 1000.0 / frames, n as f64 / frames))
+            .collect();
+        tracing::info!(
+            "long list calls per frame (VICTORY_THIN_OP_TIMES): {:.1} of a millisecond or more, {:.2} ms, {:.2} ms of it in spans of ours; by kind: {}; by span: {}",
+            long.calls as f64 / frames,
+            long.us as f64 / 1000.0 / frames,
+            long.spans_us as f64 / 1000.0 / frames,
+            ops.join(", "),
+            by.join("; ")
+        );
     }
     let mut all: Vec<(usize, [u64; 4])> =
         OP_TIMES.iter().enumerate().map(|(i, t)| (i, [0, 1, 2, 3].map(|k| t[k].swap(0, Relaxed)))).filter(|(_, t)| t[0] > 0).collect();
@@ -1031,6 +1126,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             if let Some((was, at)) = timing.replace((op, now)) {
                 op_timed(was, now.duration_since(at));
             }
+            crate::timeline::ledger_start();
         }
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;

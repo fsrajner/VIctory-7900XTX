@@ -178,14 +178,77 @@ pub struct Span {
     name: &'static str,
     /// When it began (0: nothing is recorded).
     began: u64,
+    /// It goes into this thread's ledger ([`ledger_start`]).
+    led: bool,
+}
+
+/// What spans of this thread took since [`ledger_start`]: per name the ticks,
+/// and the ticks of the outermost ones (nested spans are not counted twice
+/// there), with the depth of spans open now.
+#[derive(Default)]
+struct Ledger {
+    by: Vec<(&'static str, u64)>,
+    outer: u64,
+    depth: u32,
+}
+
+thread_local! {
+    static LEDGER_ON: Cell<bool> = const { Cell::new(false) };
+    static LEDGER: std::cell::RefCell<Ledger> = std::cell::RefCell::new(Ledger::default());
+}
+
+/// From here on this thread's spans are added up ([`ledger_take`]), whether
+/// a timeline is written or not (`crate::list::thin`: what its long calls
+/// spent their time in).
+pub(crate) fn ledger_start() {
+    LEDGER_ON.set(true);
+    LEDGER.with_borrow_mut(|l| {
+        l.by.clear();
+        l.outer = 0;
+        l.depth = 0;
+    });
+}
+
+/// What this thread's spans took since [`ledger_start`] (microseconds per
+/// name, and of the outermost), and the adding up stops.
+pub(crate) fn ledger_take(into: &mut Vec<(&'static str, u64)>) -> u64 {
+    LEDGER_ON.set(false);
+    LEDGER.with_borrow_mut(|l| {
+        into.extend(l.by.drain(..).map(|(n, t)| (n, micros(t))));
+        micros(std::mem::take(&mut l.outer))
+    })
+}
+
+#[inline(always)]
+fn led_open() -> bool {
+    let led = LEDGER_ON.get();
+    if led {
+        LEDGER.with_borrow_mut(|l| l.depth += 1);
+    }
+    led
+}
+
+fn led_close(name: &'static str, took: u64) {
+    LEDGER.with_borrow_mut(|l| {
+        l.depth = l.depth.saturating_sub(1);
+        if l.depth == 0 {
+            l.outer += took;
+        }
+        match l.by.iter_mut().find(|(n, _)| std::ptr::eq(*n, name)) {
+            Some((_, t)) => *t += took,
+            None => l.by.push((name, took)),
+        }
+    });
 }
 
 /// A span named `name`.
 #[inline(always)]
 pub fn span(name: &'static str) -> Span {
+    let led = led_open();
     Span {
         name,
-        began: if on() { ticks() } else { 0 },
+        began: if on() || led { ticks() } else { 0 },
+        led,
     }
 }
 
@@ -194,7 +257,8 @@ impl Span {
     #[inline(always)]
     pub fn next(&mut self, name: &'static str) {
         self.close();
-        (self.name, self.began) = (name, if on() { ticks() } else { 0 });
+        self.led = led_open();
+        (self.name, self.began) = (name, if on() || self.led { ticks() } else { 0 });
     }
 
     /// The span ends here.
@@ -205,7 +269,10 @@ impl Span {
         let began = std::mem::take(&mut self.began);
         if began != 0 {
             let now = ticks();
-            if micros(now - began) >= SHORTEST {
+            if std::mem::take(&mut self.led) {
+                led_close(self.name, now - began);
+            }
+            if on() && micros(now - began) >= SHORTEST {
                 put(Kind::Span, self.name, (began, now), 0, 0, 0);
             }
         }
