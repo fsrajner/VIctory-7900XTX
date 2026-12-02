@@ -135,11 +135,18 @@ def main():
     print(f"{len(rows)} seconds (world + {skip:.0f} s on); fastest {n}: {mean(fast, 'ms_frame'):.1f} ms/frame, "
           f"slowest {n}: {mean(slow, 'ms_frame'):.1f} ms/frame, median {statistics.median(r['ms_frame'] for _, r in rows):.1f}")
     print(f"slowest seconds: {', '.join(s[11:] + f' ({r['ms_frame']:.0f})' for s, r in sorted(slow, key=lambda x: x[0]))}")
+    # The goal: no second of play below 25 fps (40 ms a frame).
+    ms = sorted(r["ms_frame"] for _, r in rows)
+    p95 = ms[min(len(ms) - 1, int(len(ms) * 0.95))]
+    over = sum(1 for m in ms if m > 40.0)
+    print(f"goal (25 fps at worst): {over} of {len(ms)} seconds over 40 ms/frame ({100.0 * over / len(ms):.0f}%), "
+          f"worst 5% from {p95:.1f} ms, worst {ms[-1]:.1f} ms")
     print()
     if len(sys.argv) > 4:
         import json
         with open(sys.argv[4], "w") as out:
-            json.dump({"fast": {k: mean(fast, k) for k in keys}, "slow": {k: mean(slow, k) for k in keys},
+            json.dump({"over_40": over, "p95": p95, "worst": ms[-1],
+                       "fast": {k: mean(fast, k) for k in keys}, "slow": {k: mean(slow, k) for k in keys},
                        "all": {k: mean(rows, k) for k in keys}, "seconds": len(rows)}, out)
     print(f"{'figure':32} {'fast':>9} {'slow':>9} {'grew':>9}")
     diffs = [(k, mean(fast, k), mean(slow, k)) for k in keys if k not in ("fps",)]
