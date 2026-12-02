@@ -4113,6 +4113,7 @@ pub(crate) mod awake;
 mod card_steps;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
+mod pace;
 mod panel;
 mod place;
 pub(crate) mod profile;
@@ -9781,6 +9782,26 @@ struct Presenter {
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
     panel: panel::Panel,
+    /// Presents shown at an even pace ([`pace`]).
+    pace: pace::Pace,
+}
+
+impl Presenter {
+    /// Shows the back buffer (its copy was sent in the frame's place among
+    /// the submissions) and counts the frame: whether it was shown.
+    fn show(&mut self) -> bool {
+        let mut showing = crate::timeline::span("the host's Present");
+        // SAFETY: our own live swap chain, under the presenter's lock.
+        let status = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        self.pace.shown(std::time::Instant::now());
+        showing.next("the frame meter");
+        if status == windows::Win32::Foundation::S_OK {
+            self.panel.frame(self.meter.line_due());
+        }
+        let presented = self.meter.record_present(self.hwnd, status);
+        showing.end();
+        presented
+    }
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -10263,6 +10284,11 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        // The present held back for an even pace ([`pace`]) is shown first:
+        // this frame's copy goes into the next back buffer.
+        if p.pace.take(true).is_some() {
+            p.show();
+        }
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
@@ -10493,20 +10519,38 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
-            let mut showing = crate::timeline::span("the host's Present");
-            let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
-            showing.next("the frame meter");
-            if status == windows::Win32::Foundation::S_OK {
-                p.panel.frame(p.meter.line_due());
-            }
-            let presented = p.meter.record_present(p.hwnd, status);
-            showing.end();
+            // Ready early: held back for an even pace ([`pace`]), shown by
+            // the pace thread when due, or first thing at the next present.
+            let now = std::time::Instant::now();
+            let presented = match p.pace.ready(now).filter(|_| pace::on()) {
+                Some(due) if pace::wake_at(due) => {
+                    p.pace.hold(frame, due, now);
+                    true
+                }
+                _ => p.show(),
+            };
             if !presented { return None; }
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// The present held back for an even pace ([`pace`]) is shown if its
+    /// time has come; when it is due, if that is later. For the thread that
+    /// shows them.
+    fn show_held(&self) -> Option<std::time::Instant> {
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let p = presenter.as_mut()?;
+        let (_, due) = p.pace.held?;
+        if std::time::Instant::now() < due {
+            return Some(due);
+        }
+        if p.pace.take(false).is_some() {
+            p.show();
+        }
+        None
     }
 
     fn presenter(
@@ -10554,6 +10598,7 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
+                pace: pace::Pace::default(),
             })
         }
     }
