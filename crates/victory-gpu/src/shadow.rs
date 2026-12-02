@@ -2213,6 +2213,10 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
 /// The kernel's page.
 const KERNEL_PAGE: usize = 4096;
 
+/// Ranges [`Shadow::nothing_new_each`] looks at under one taking of the
+/// shadow's locks (others wait at most for that many).
+const NOTHING_NEW_PIECE: usize = 64;
+
 /// Whether a refresh looks if what counts as written is only what a landing
 /// put there, and then sends nothing of it up (`VICTORY_LAND_ECHO=0`: it copies
 /// and sends it, as before).
@@ -4239,6 +4243,57 @@ impl Shadow {
             add(C::Unchanged, (to - from) as u64);
         }
         same
+    }
+
+    /// [`Shadow::nothing_new`] of each of `ranges` (`[from, to)` each), in
+    /// their order. The shadow's locks are taken once for a piece of
+    /// [`NOTHING_NEW_PIECE`] ranges, and the counts are added once, instead
+    /// of three locks and two shared counters a range: a flush asks this of
+    /// some 250 ranges of one shadow, and 95 % of them copy nothing
+    /// (`VICTORY_REFRESH_BATCH`, on; 0: one by one, as before; A/B-able).
+    pub(crate) fn nothing_new_each(&self, ranges: &[(usize, usize)]) -> Vec<bool> {
+        if !crate::toggled!("VICTORY_REFRESH_BATCH") {
+            return ranges.iter().map(|&(from, to)| self.nothing_new(from, to - from)).collect();
+        }
+        if self.place.is_some() {
+            return vec![true; ranges.len()];
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let mut out = Vec::with_capacity(ranges.len());
+        #[cfg(feature = "diagnostics")]
+        let mut unchanged = 0u64;
+        for piece in ranges.chunks(NOTHING_NEW_PIECE) {
+            // As in `nothing_new`: not watched (or no longer), ask.
+            let watched = matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED);
+            let pending = if watched { self.pending.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { Vec::new() };
+            let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            let ranged = *self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+            for &(address, stop) in piece {
+                let (from, to) = (address.max(start), stop.min(end));
+                if from >= to {
+                    out.push(true);
+                    continue;
+                }
+                if !watched || pending.iter().any(|&(a, e)| a < to && e > from) {
+                    out.push(false);
+                    continue;
+                }
+                let whole = ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0);
+                let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, whole);
+                #[cfg(feature = "diagnostics")]
+                if same {
+                    unchanged += (to - from) as u64;
+                }
+                out.push(same);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if unchanged > 0 {
+            use crate::copystat::{C, add};
+            add(C::Checked, unchanged);
+            add(C::Unchanged, unchanged);
+        }
+        out
     }
 
     /// The latest asking after which a range that holds `[from, to)` was

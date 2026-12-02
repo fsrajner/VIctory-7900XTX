@@ -8152,6 +8152,19 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line, inside the flushes of refreshes
+/// ([`Batch::refresh_group`]): copies (groups) of the flushes on several
+/// threads, the refreshes of the largest group of each summed, nanoseconds
+/// finding those known to copy nothing and refreshing the others (all
+/// threads), the longest group's nanoseconds of each such flush summed, and
+/// those flushes.
+#[cfg(feature = "diagnostics")]
+static REFRESH_IN: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// The longest group's nanoseconds of the flush being run.
+#[cfg(feature = "diagnostics")]
+static LONGEST_GROUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
 struct Split(std::cell::Cell<std::time::Instant>);
@@ -8183,6 +8196,24 @@ fn split_line(frames: f64) {
     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
     let h: Vec<f64> = crate::draw::HEAP_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
+    {
+        let r: Vec<f64> = REFRESH_IN.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64).collect();
+        let wide = r[5].max(1.0);
+        tracing::info!(
+            "refreshes per frame, inside the flushes: {:.1} ms finding those known to copy nothing, {:.1} ms refreshing the others \
+             (all threads); {:.0} flushes on several threads, of {:.1} copies each, the largest of {:.0} refreshes, the longest \
+             copy {:.2} ms a flush ({:.1} ms a frame) (VICTORY_REFRESH_BATCH is {}, VICTORY_REFRESH_CHECK_FIRST is {})",
+            r[2] / 1e6 / frames,
+            r[3] / 1e6 / frames,
+            r[5] / frames,
+            r[0] / wide,
+            r[1] / wide,
+            r[4] / 1e6 / wide,
+            r[4] / 1e6 / frames,
+            if crate::toggled!("VICTORY_REFRESH_BATCH") { "on" } else { "off" },
+            if crate::toggled!("VICTORY_REFRESH_CHECK_FIRST") { "on" } else { "off" }
+        );
+    }
     tracing::info!(
         "preparing per frame, the submitting thread: {:.1} ms asking the write watch ({:.1} of them finding what to ask), {:.1} putting the title's bytes under flights' \
          writes, {:.1} in the lists' steps (refreshes {:.1} in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on \
@@ -8920,6 +8951,65 @@ impl Batch {
     }
 
     /// Brings `[from, to)` of a copy up to date, timed.
+    /// The refreshes `spans` of one copy (on one thread): with `many`, those
+    /// known to copy nothing are left out here (`VICTORY_REFRESH_BATCH`:
+    /// all of them first, under the copy's locks taken once).
+    fn refresh_group(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)], many: bool) {
+        let Some(shadow) = spans.first().map(|s| &s.0) else {
+            return;
+        };
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let mut checking = 0u64;
+        #[cfg(feature = "diagnostics")]
+        let mut skipped = 0u64;
+        if many && crate::toggled!("VICTORY_REFRESH_BATCH") {
+            let ranges: Vec<(usize, usize)> = spans.iter().map(|r| (r.1, r.2)).collect();
+            let same = shadow.nothing_new_each(&ranges);
+            #[cfg(feature = "diagnostics")]
+            {
+                checking = began.elapsed().as_nanos() as u64;
+            }
+            for (&(_, from, to), same) in spans.iter().zip(same) {
+                if same {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        skipped += 1;
+                    }
+                    continue;
+                }
+                Self::update(shadow, from, to);
+            }
+        } else {
+            for &(_, from, to) in spans {
+                #[cfg(feature = "diagnostics")]
+                let asked = std::time::Instant::now();
+                let same = many && shadow.nothing_new(from, to - from);
+                #[cfg(feature = "diagnostics")]
+                {
+                    checking += asked.elapsed().as_nanos() as u64;
+                }
+                if same {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        skipped += 1;
+                    }
+                    continue;
+                }
+                Self::update(shadow, from, to);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let took = began.elapsed().as_nanos() as u64;
+            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+            REFRESH_IN[2].fetch_add(checking, Ordering::Relaxed);
+            REFRESH_IN[3].fetch_add(took.saturating_sub(checking), Ordering::Relaxed);
+            LONGEST_GROUP.fetch_max(took, Ordering::Relaxed);
+        }
+    }
+
     fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
@@ -9056,14 +9146,37 @@ impl Batch {
         let mut spans = spans;
         // (Renderer port #6: on the threads beside, whatever their number.)
         let many = spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4;
-        if !many {
+        // Many: those known to copy nothing are found here as well, a copy's
+        // ranges under its locks taken once, and only what may copy goes to
+        // the threads beside (`VICTORY_REFRESH_CHECK_FIRST`, on; 0: the
+        // threads beside find them; A/B-able; with `VICTORY_REFRESH_BATCH`).
+        let first = many && crate::toggled!("VICTORY_REFRESH_BATCH") && crate::toggled!("VICTORY_REFRESH_CHECK_FIRST");
+        if !many || first {
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             #[cfg(feature = "diagnostics")]
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+            let began = std::time::Instant::now();
+            if crate::toggled!("VICTORY_REFRESH_BATCH") {
+                // A copy's ranges together, under its locks taken once.
+                let groups = group_spans_by_shadow(&mut spans);
+                let mut keep = Vec::with_capacity(spans.len());
+                for &(lo, hi) in &groups {
+                    let ranges: Vec<(usize, usize)> = spans[lo..hi].iter().map(|r| (r.1, r.2)).collect();
+                    keep.extend(spans[lo].0.nothing_new_each(&ranges).into_iter().map(|same| !same));
+                }
+                let mut keep = keep.into_iter();
+                spans.retain(|_| keep.next().unwrap_or(true));
+            } else {
+                spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+                REFRESH_IN[2].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
         }
+        let many = many && !first;
         let ahead = spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
@@ -9077,17 +9190,16 @@ impl Batch {
             if let Some(tex) = due.first() {
                 tex.refresh();
             } else if let Some(&(lo, hi)) = groups.first() {
-                let shadow = &spans[lo].0;
-                for &(_, from, to) in &spans[lo..hi] {
-                    if many && shadow.nothing_new(from, to - from) {
-                        #[cfg(feature = "diagnostics")]
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    Self::update(shadow, from, to);
-                }
+                Self::refresh_group(&spans[lo..hi], many);
             }
         } else if total > 1 {
+            #[cfg(feature = "diagnostics")]
+            {
+                REFRESH_IN[0].fetch_add(groups.len() as u64, Ordering::Relaxed);
+                REFRESH_IN[1].fetch_add(groups.iter().map(|g| g.1 - g.0).max().unwrap_or(0) as u64, Ordering::Relaxed);
+                REFRESH_IN[5].fetch_add(1, Ordering::Relaxed);
+                LONGEST_GROUP.store(0, Ordering::Relaxed);
+            }
             crate::shadow::wide_each(total, move |i| {
                 // The textures first: they are the longer pieces.
                 let Some(g) = i.checked_sub(due.len()) else {
@@ -9095,16 +9207,10 @@ impl Batch {
                     return;
                 };
                 let (lo, hi) = groups[g];
-                let shadow = &spans[lo].0;
-                for &(_, from, to) in &spans[lo..hi] {
-                    if many && shadow.nothing_new(from, to - from) {
-                        #[cfg(feature = "diagnostics")]
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    Self::update(shadow, from, to);
-                }
+                Self::refresh_group(&spans[lo..hi], many);
             });
+            #[cfg(feature = "diagnostics")]
+            REFRESH_IN[4].fetch_add(LONGEST_GROUP.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         if ahead {
             crate::watch::ask_ahead_done();
@@ -12203,6 +12309,31 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     /// Multiple disjoint sub-intervals of the same `Shadow` must group into one
     /// worker slice in ascending order with holes preserved so every parallel
     /// worker owns a distinct `Shadow`.
+    /// The ranges of one copy asked together answer as asked one by one,
+    /// in their order, out of range ones included.
+    #[test]
+    fn nothing_new_each_answers_as_one_by_one() {
+        let mut buf = vec![0u8; 0x20_0000];
+        let shadow = crate::shadow::Shadow::unbacked(0x1000_0000, buf.as_mut_ptr(), 0x20_0000, false);
+        let ranges = [
+            (0x1000_0000, 0x1000_1000),
+            (0x0f00_0000, 0x0f00_1000),
+            (0x1010_0000, 0x1012_0000),
+            (0x2000_0000, 0x2000_0100),
+            (0x101f_f000, 0x1020_1000),
+        ];
+        let each = shadow.nothing_new_each(&ranges);
+        let one: Vec<bool> = ranges.iter().map(|&(from, to)| shadow.nothing_new(from, to - from)).collect();
+        assert_eq!(each, one);
+        assert_eq!(each.len(), ranges.len());
+        assert!(each[1] && each[3], "ranges outside the copy copy nothing");
+        let many: Vec<(usize, usize)> = (0..200).map(|i| (0x1000_0000 + i * 0x1000, 0x1000_0800 + i * 0x1000)).collect();
+        assert_eq!(
+            shadow.nothing_new_each(&many),
+            many.iter().map(|&(from, to)| shadow.nothing_new(from, to - from)).collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn group_spans_by_shadow_keeps_same_shadow_on_single_worker_and_preserves_holes() {
         use super::group_spans_by_shadow;
