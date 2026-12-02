@@ -46,6 +46,12 @@ PATTERNS = [
     ("locks", "waits for the write trackers' locks per frame", r"ranges held [\d.]+ ([\d.]+) ms, journal read [\d.]+ ([\d.]+) ms, journal noted in [\d.]+ ([\d.]+) ms, guards [\d.]+ ([\d.]+) ms",
      ["lock_ranges", "lock_journal_read", "lock_journal_noted", "lock_guards"]),
 ]
+PATTERNS += [
+    ("copies", "copystat: copies per frame:", r"([\d.]+) submissions; ([\d.]+) title copies ([\d.]+) MB; ([\d.]+) refreshes ([\d.]+) MB.*?moves ([\d.]+) ms, ([\d.]+) MB unmapped; ([\d.]+) page faults; ([\d.]+) watches ([\d.]+) ms.*?([\d.]+) fallbacks; ([\d.]+) guard faults; textures ([\d.]+) MB watched and changed, ([\d.]+) MB hashed, ([\d.]+) MB of them changed",
+     ["cs_submissions", "title_copies", "title_copies_mb", "cs_refreshes", "cs_refresh_mb", "moves_ms", "unmapped_mb", "page_faults", "watches", "watches_ms", "fallbacks", "guard_faults", "tex_watched_changed_mb", "tex_hashed_mb", "tex_changed_mb"]),
+    ("behind", "writes behind the guards, since the start", r"([\d.]+) DirectStorage writes into physical pages at addresses the\s+title had mapped \(([\d.]+) MB\); ([\d.]+) guarded 64 KiB blocks",
+     ["ds_writes_total", "ds_mb_total", "ds_guarded_blocks_total"]),
+]
 COMPILED = [(n, key, re.compile(rx), names) for n, key, rx, names in PATTERNS]
 WAITED = re.compile(r"waited for flights, per frame: ([\d.]+) ms in [\d.]+ waits for (.+?) \+0x")
 
