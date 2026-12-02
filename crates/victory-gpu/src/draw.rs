@@ -704,11 +704,8 @@ impl State {
         let confirmed = !self.dynamic.is_empty()
             && crate::descriptor::host::reclaim_dynamic()
             && crate::host::host().is_some_and(|host| host.submitted_work_complete());
-        for (heap, first, n) in self.dynamic.drain(..) {
-            if let Some(heap) = heap.upgrade() {
-                heap.release(first, n, confirmed);
-            }
-        }
+        crate::descriptor::host::HostHeap::release_all(&self.dynamic, confirmed);
+        self.dynamic.clear();
     }
 
     /// The list's submission has run (submissions are waited for): the
