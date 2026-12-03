@@ -48,7 +48,8 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub(super) fn on() -> bool {
-    crate::toggled!("VICTORY_PRESENT_PACE")
+    // (With frame generation its swap chain paces, `crate::framegen`.)
+    crate::toggled!("VICTORY_PRESENT_PACE") && !crate::framegen::wrapped()
 }
 
 /// A longer time between two presents is no frame (a load, a pause).

@@ -14,6 +14,10 @@
 #   noRT    FSR 4, ray tracing nélkül
 # Környezet: minden VICTORY_* átmegy (a preset csak az üres értékeket tölti ki).
 # Teljes képernyő gamescope-pal: VICTORY_GAMESCOPE=1 ./port-linux.sh (részletek lent, a gamescope-blokknál).
+# AMD frame generation (FSR 3 képköztes képkocka, opcionális): VICTORY_FRAMEGEN=1 ./port-linux.sh. Kell hozzá a
+#   fidelityfx/amd_fidelityfx_framegeneration_dx12.dll (AMD FidelityFX SDK v2.4.0, lásd fidelityfx/SOURCE.txt). A játék
+#   FSR-bemeneteiből (mélység, mozgásvektorok) minden két képkocka közé egy generált kerül; ~30 fps alapnál az AMD
+#   60+ fps alapot ajánl, ezért több lehet a hiba a képen és +1 képkocka a késleltetés. Az UI is mozdulhat vele.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=/dev/null

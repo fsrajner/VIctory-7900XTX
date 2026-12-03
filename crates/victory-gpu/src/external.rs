@@ -43,6 +43,11 @@ impl Recording<'_> {
     pub fn commands(&self) -> &ID3D12GraphicsCommandList {
         &self.0.list
     }
+
+    /// The host list itself (for work at its submission).
+    pub(crate) fn host_list(&self) -> &crate::host::HostList {
+        self.0
+    }
 }
 
 /// The producer recorded its output on the host's command list.

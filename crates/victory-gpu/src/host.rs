@@ -9890,7 +9890,11 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+/// The swap chain's buffers: 2, and 3 with frame generation, whose swap chain
+/// holds one back while it paces a generated frame before it.
+fn buffers() -> u32 {
+    if crate::framegen::wanted() { 3 } else { 2 }
+}
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
@@ -10437,7 +10441,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(buffers(), width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
             };
             match resized {
                 Ok(()) => {
@@ -10607,6 +10611,8 @@ impl Host {
                 crate::popwatch::take(&self.device, list, texture)
             };
             p.panel.draw(self, copy, &back, (width, height), format);
+            // Frame generation's preparation, on the list before the present.
+            crate::framegen::before_present(list, p.swap_chain.as_raw(), (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -10708,13 +10714,16 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
             let swap_chain = factory
                 .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+                .cast::<IDXGISwapChain4>()?;
+            // With frame generation asked for: the library's, which presents
+            // a generated frame before each of ours.
+            let swap_chain = crate::framegen::wrap(&self.queue, swap_chain).cast::<IDXGISwapChain3>()?;
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");

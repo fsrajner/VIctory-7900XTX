@@ -108,7 +108,8 @@ before=$(ls -t "$RT"/logs/run-*.log 2>/dev/null | head -1)
 # Alapból láthatatlanul (gamescope headless: saját, kép nélküli kompozitor 4K-ban, nem veszi el a
 # fókuszt); BENCH_VISIBLE=1: rendes ablakban.
 if [[ ${BENCH_VISIBLE:-0} != 1 ]] && command -v gamescope >/dev/null; then
-    gamescope --backend headless -w 3840 -h 2160 -W 3840 -H 2160 -- "$RT/${LAUNCH[0]}" "${LAUNCH[@]:1}" >/dev/null 2>&1 &
+    # shellcheck disable=SC2086 # BENCH_GAMESCOPE_ARGS: további kapcsolók (pl. "-r 144").
+    gamescope --backend headless -w 3840 -h 2160 -W 3840 -H 2160 ${BENCH_GAMESCOPE_ARGS:-} -- "$RT/${LAUNCH[0]}" "${LAUNCH[@]:1}" >/dev/null 2>&1 &
 else
     "$RT/${LAUNCH[0]}" "${LAUNCH[@]:1}" >/dev/null 2>&1 &
 fi
