@@ -235,12 +235,13 @@ impl Front {
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
+            inner.all.push((words.as_ptr() as usize, words.len()));
             inner.chunks.push_back(words);
             inner.handed += 1;
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
-            held(&READY).push_back(recording.clone());
+            held(&READY).push_back(Work::List(recording.clone()));
             WORK.notify_one();
         }
     }
@@ -252,6 +253,9 @@ impl Front {
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
+        if let Some(recording) = &self.recording {
+            recording.split();
+        }
     }
 }
 
@@ -288,7 +292,7 @@ impl SpareWords {
 }
 
 /// Recordings with words to translate.
-static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+static READY: Mutex<VecDeque<Work>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 /// The recordings begun, for [`Front::bound`] (some are gone).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
@@ -350,6 +354,54 @@ struct Inner {
     translated: u64,
     /// Threads waiting in [`Recording::caught_up`].
     waiters: u32,
+    /// Every stream handed over, in order: where its words are and how
+    /// many (they stay there until the recording is translated). A piece
+    /// of the list ([`Recording::split`]) replays what the title set in
+    /// the streams before it.
+    all: Vec<(usize, usize)>,
+    /// Some of it was translated at the title's call ([`Front::here`]): it
+    /// is not split.
+    here: bool,
+    /// Split into pieces translated by several threads, while they are.
+    split: Option<Split>,
+}
+
+/// A recording translated in pieces ([`Recording::split`]): its own list of
+/// ours takes the first, a list of ours each of the others; when all are
+/// translated they are joined to the first in order (`crate::list::join`).
+struct Split {
+    /// The lists of the pieces after the first (0: not translated yet).
+    backs: Vec<usize>,
+    /// Pieces not translated yet, the first among them.
+    left: usize,
+    /// The first piece is translated.
+    first_done: bool,
+}
+
+/// Work for the threads that translate: what a recording has to translate,
+/// or a piece of a recording split ([`Recording::split`]).
+enum Work {
+    List(Arc<Recording>),
+    Piece(Piece),
+}
+
+impl Work {
+    fn run(self) {
+        match self {
+            Work::List(recording) => recording.run(),
+            Work::Piece(piece) => piece.run(),
+        }
+    }
+}
+
+/// A piece of a recording after its first: its streams, and where the
+/// streams before it are, whose state it replays first.
+struct Piece {
+    recording: Arc<Recording>,
+    /// 1 for the second piece, and so on.
+    index: usize,
+    before: Vec<(usize, usize)>,
+    streams: Vec<Vec<u64>>,
 }
 
 impl Recording {
@@ -395,6 +447,19 @@ impl Recording {
                     if inner.waiting_for_back {
                         self.moved.notify_all();
                     }
+                    if let Some(split) = inner.split.as_mut()
+                        && !split.first_done
+                    {
+                        split.first_done = true;
+                        let back = inner.back as This;
+                        drop(inner);
+                        // The first piece ends where the second begins.
+                        #[cfg(not(test))]
+                        super::close(back);
+                        #[cfg(test)]
+                        let _ = back;
+                        self.piece_done(None);
+                    }
                     return;
                 };
                 if inner.back == 0 {
@@ -405,6 +470,139 @@ impl Recording {
             let closed = self.translate_on(back, &chunk);
             self.translated(chunk, closed, true);
         }
+    }
+
+    /// A recording just closed by the title with much of it not translated
+    /// yet: what is not is split into pieces that threads of ours translate
+    /// at once, each on a list of ours of its own after replaying what the
+    /// title set before it (`VICTORY_THIN_SPLIT`, streams; 0: never).
+    ///
+    /// Why: at a camera cut the title records 10,000 to 35,000 calls into
+    /// one list, which one thread took 100 to 170 ms for (and 600 ms as the
+    /// world appeared), with the card and the line of submissions waiting
+    /// behind it, and the other threads idle.
+    /// shortcut: as two lists translated at once, a piece may find what an
+    /// earlier piece of the same list will bring up to date already done.
+    fn split(self: &Arc<Self>) {
+        let least = split_least();
+        let threads = THREADS.load(Relaxed).min(split_pieces());
+        if least == 0 || threads < 2 {
+            return;
+        }
+        let pieces = {
+            let mut inner = held(&self.inner);
+            let n = inner.chunks.len();
+            #[cfg(feature = "diagnostics")]
+            if inner.handed >= 32 {
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Relaxed) < 400 {
+                    tracing::info!(
+                        handed = inner.handed,
+                        pending = n,
+                        translated = inner.translated,
+                        here = inner.here,
+                        scheduled = inner.scheduled,
+                        "a long list closed (VICTORY_THIN_SPLIT)"
+                    );
+                }
+            }
+            if inner.here || inner.split.is_some() || inner.closed || n < least || self.abandoned.load(Acquire) {
+                return;
+            }
+            // Lists of mostly dispatches (the ray-tracing structure builder's)
+            // are left whole: their dispatches make title memory ready under
+            // one lock (`crate::memory::ready`), and pieces of them only waited
+            // for each other there (109 ms a frame of 197 in calls over a
+            // millisecond, run split-op).
+            let (mut draws, mut dispatches) = (0usize, 0usize);
+            for stream in &inner.chunks {
+                let mut i = 0;
+                while i < stream.len() {
+                    let op = stream[i] & 0xffff;
+                    if op == Plain::DISPATCH as u64 || op == Plain::DISPATCH_X as u64 {
+                        dispatches += 1;
+                    } else if op == Plain::EXECUTE_INDIRECT as u64
+                        || op == Plain::DRAW as u64
+                        || op == Plain::DRAW_INDEXED as u64
+                        || op == Plain::DISPATCH_MESH as u64
+                    {
+                        draws += 1;
+                    }
+                    i += 1 + (stream[i] >> 16) as usize;
+                }
+            }
+            if dispatches > draws && !split_compute() {
+                SPLITS[3].fetch_add(1, Relaxed);
+                return;
+            }
+            let size = n.div_ceil(threads).max(least / 2).max(1);
+            let count = n.div_ceil(size);
+            if count < 2 {
+                return;
+            }
+            let first = inner.all.len() - n;
+            let tail: Vec<Vec<u64>> = inner.chunks.drain(size..).collect();
+            let mut pieces = Vec::with_capacity(count - 1);
+            let mut streams = tail.into_iter();
+            for index in 1..count {
+                let from = first + index * size;
+                let take = size.min(n - index * size);
+                pieces.push(Piece {
+                    recording: self.clone(),
+                    index,
+                    before: inner.all[..from].to_vec(),
+                    streams: streams.by_ref().take(take).collect(),
+                });
+            }
+            inner.split = Some(Split { backs: vec![0; count - 1], left: count, first_done: false });
+            pieces
+        };
+        SPLITS[0].fetch_add(1, Relaxed);
+        SPLITS[1].fetch_add(pieces.len() as u64 + 1, Relaxed);
+        {
+            let mut ready = held(&READY);
+            // Ahead of lists still being recorded: this one is closed, and
+            // submitted soon if not already.
+            for piece in pieces.into_iter().rev() {
+                ready.push_front(Work::Piece(piece));
+            }
+        }
+        WORK.notify_all();
+    }
+
+    /// A piece is translated: the first (`None`), or a later one, with its
+    /// list of ours and the streams it translated. When it was the last
+    /// one, the pieces are joined in order and the recording is done.
+    fn piece_done(&self, piece: Option<(usize, This, Vec<Vec<u64>>)>) {
+        let mut inner = held(&self.inner);
+        if let Some((index, back, streams)) = piece {
+            let n = streams.len() as u64;
+            inner.kept.extend(streams);
+            inner.translated += n;
+            if inner.waiters > 0 {
+                self.moved.notify_all();
+            }
+            if let Some(split) = inner.split.as_mut() {
+                split.backs[index - 1] = back as usize;
+            }
+        }
+        let Some(split) = inner.split.as_mut() else { return };
+        split.left -= 1;
+        if split.left > 0 {
+            return;
+        }
+        let Some(split) = inner.split.take() else { return };
+        let main = inner.back as This;
+        drop(inner);
+        for back in split.backs {
+            #[cfg(not(test))]
+            if !super::join(main, back as This) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("a piece of a list translated by several threads could not be joined: it is left out"));
+            }
+            held(&BACKS).push(back);
+        }
+        self.closed_now(held(&self.inner));
     }
 
     /// Waits until all that was handed over of it by now is translated.
@@ -423,6 +621,7 @@ impl Recording {
     fn translate_one(&self, words: Vec<u64>) {
         let back = {
             let mut inner = held(&self.inner);
+            inner.here = true;
             if inner.back == 0 {
                 inner.back = back_list(self.kind) as usize;
             }
@@ -466,6 +665,13 @@ impl Recording {
             }
         }
         if closed {
+            self.closed_now(inner);
+        }
+    }
+
+    /// Translated to its end, the last call closed it.
+    fn closed_now(&self, mut inner: std::sync::MutexGuard<'_, Inner>) {
+        {
             inner.closed = true;
             let kept = std::mem::take(&mut inner.kept);
             self.done.store(true, Release);
@@ -512,6 +718,118 @@ impl Drop for Recording {
     }
 }
 
+impl Piece {
+    fn run(self) {
+        let Piece { recording, index, before, streams } = self;
+        let back = back_list(recording.kind);
+        let began = std::time::Instant::now();
+        #[cfg(not(test))]
+        replay(back, &before);
+        #[cfg(test)]
+        let _ = before;
+        SPLITS[2].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let mut closed = false;
+        for stream in &streams {
+            closed |= recording.translate_on(back, stream);
+        }
+        if !closed {
+            // It ends where the next piece begins.
+            #[cfg(not(test))]
+            super::close(back);
+        }
+        recording.piece_done(Some((index, back, streams)));
+    }
+}
+
+/// The streams' calls that set state, done on `list` (a list of ours just
+/// taken, which the first stream resets): those that only set the draw
+/// state in order, of those the host list is given at once only the last of
+/// each kind. Draws, copies, barriers, waits and the like are left out; the
+/// upload memory named is the first translation's to take.
+#[cfg(not(test))]
+fn replay(list: This, streams: &[(usize, usize)]) {
+    const ONCE: [u64; 7] = [
+        Plain::TOPOLOGY as u64,
+        Plain::STENCIL_REF as u64,
+        Plain::DEPTH_BOUNDS as u64,
+        VIEWPORTS,
+        SCISSORS,
+        BLEND_FACTOR,
+        TARGETS,
+    ];
+    let mut last: [Option<(usize, usize, usize)>; 7] = [None; 7];
+    for (s, &(at, len)) in streams.iter().enumerate() {
+        // SAFETY: a stream handed over by this recording, kept until it is
+        // translated, which waits for this piece.
+        let stream = unsafe { std::slice::from_raw_parts(at as *const u64, len) };
+        let mut i = 0;
+        while i < stream.len() {
+            let (op, n) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+            let w = &stream[i + 1..i + 1 + n];
+            if let Some(k) = ONCE.iter().position(|&o| o == op) {
+                last[k] = Some((s, i + 1, n));
+            } else if op == RESET
+                || op == HEAPS
+                || op == COMPUTE_CONSTANTS
+                || op == GRAPHICS_CONSTANTS
+                || op == INDEX_BUFFER
+                || op == VERTEX_BUFFERS
+            {
+                run_other(list, op, w);
+            } else if op == Plain::COMPUTE_TABLE as u64
+                || op == Plain::GRAPHICS_TABLE as u64
+                || op == Plain::COMPUTE_CONSTANT as u64
+                || op == Plain::GRAPHICS_CONSTANT as u64
+                || op == Plain::COMPUTE_VIEW as u64
+                || op == Plain::GRAPHICS_VIEW as u64
+                || op == Plain::SET_PIPELINE as u64
+            {
+                run_plain(op, list, w);
+            }
+            i += 1 + n;
+        }
+    }
+    for (k, found) in last.iter().enumerate() {
+        let Some((s, from, n)) = *found else { continue };
+        let (at, len) = streams[s];
+        // SAFETY: as above.
+        let stream = unsafe { std::slice::from_raw_parts(at as *const u64, len) };
+        let w = &stream[from..from + n];
+        if !run_plain(ONCE[k], list, w) {
+            run_other(list, ONCE[k], w);
+        }
+    }
+}
+
+/// The streams not translated yet from which a list the title closes is
+/// split ([`Recording::split`]; `VICTORY_THIN_SPLIT`, 0: never; 32 a good start).
+fn split_least() -> usize {
+    static LEAST: OnceLock<usize> = OnceLock::new();
+    *LEAST.get_or_init(|| std::env::var("VICTORY_THIN_SPLIT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// The most pieces a list is split into (`VICTORY_THIN_SPLIT_PIECES`, 4).
+fn split_pieces() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_THIN_SPLIT_PIECES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4)
+    })
+}
+
+/// Whether lists of mostly dispatches are split too
+/// (`VICTORY_THIN_SPLIT_COMPUTE=1`; [`Recording::split`]).
+fn split_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_SPLIT_COMPUTE").is_some_and(|v| v == "1"))
+}
+
+/// The threads that translate.
+static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Since the last line: lists split, their pieces, the microseconds pieces
+/// replayed state, and lists of mostly dispatches left whole
+/// ([`Recording::split`]).
+static SPLITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 fn give_back(streams: impl IntoIterator<Item = Vec<u64>>) {
     let mut words = held(&WORDS);
     for stream in streams {
@@ -540,21 +858,22 @@ fn back_list(kind: u32) -> This {
 
 fn start() {
     let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    THREADS.store(threads, Relaxed);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
             loop {
-                let recording = {
+                let work = {
                     let mut ready = held(&READY);
                     loop {
                         match ready.pop_front() {
-                            Some(r) => break r,
+                            Some(w) => break w,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
                     }
                 };
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
             }
@@ -603,6 +922,17 @@ pub(crate) fn line(frames: f64) {
         s[5] / 1000.0,
         in_order()
     );
+    if split_least() > 0 {
+        let p: Vec<u64> = SPLITS.iter().map(|s| s.swap(0, Relaxed)).collect();
+        tracing::info!(
+            "lists split for several threads since the last line (VICTORY_THIN_SPLIT={}): {} in {} pieces, {:.1} ms replaying state; {} of mostly dispatches left whole",
+            split_least(),
+            p[0],
+            p[1],
+            p[2] as f64 / 1000.0,
+            p[3]
+        );
+    }
     #[cfg(feature = "diagnostics")]
     op_line(frames);
     let l: Vec<u64> = LONGEST.iter().map(|s| s.swap(0, Relaxed)).collect();
@@ -1226,81 +1556,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if run_plain(op, list, w) {
             continue;
         }
-        let n = w.first().map_or(0, |&n| n as usize);
-        match op {
-            RESET => {
-                // (Only whether there is an allocator is looked at.)
-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
-            }
-            CLOSE => {
-                super::close(list);
-                closed = true;
-            }
-            BARRIER => {
-                super::barrier(list, n as u32, at_or(w, 1));
-            }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
-            VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
-            SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
-            BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
-            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
-            COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
-            VERTEX_BUFFERS => {
-                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
-                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
-            }
-            TARGETS => {
-                let mut handles = [0u64; 8];
-                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
-                for (k, h) in handles.iter_mut().enumerate().take(n) {
-                    if w[1] >> k & 1 != 0 {
-                        *h = place(k);
-                    }
-                }
-                let depth = if w[2] != 0 { place(n) } else { 0 };
-                state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
-            }
-            CLEAR_RTV => {
-                super::clear_rtv(
-                    list,
-                    w[1..].as_ptr() as u64,
-                    at_or(w, 1 + RECORD),
-                    n as u32,
-                    at(w, 1 + RECORD + 2, n),
-                );
-            }
-            CLEAR_DSV => {
-                super::clear_dsv(
-                    list,
-                    w[3..].as_ptr() as u64,
-                    w[1] as u32,
-                    Word::unword(w[2]),
-                    (w[1] >> 32) as u8,
-                    n as u32,
-                    at(w, 3 + RECORD, n),
-                );
-            }
-            COPY_TEXTURE => {
-                let step = size_of::<CopyLocation>().div_ceil(8);
-                let boxed = (w[1] >> 32) as usize;
-                super::copy_texture_region(
-                    list,
-                    at_or(w, 2),
-                    w[0] as u32,
-                    (w[0] >> 32) as u32,
-                    w[1] as u32,
-                    at_or(w, 2 + step),
-                    at(w, 2 + 2 * step, boxed),
-                );
-            }
-            _ => {}
+        if run_other(list, op, w) {
+            closed = true;
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -1308,6 +1565,89 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         op_timed(was, at.elapsed());
     }
     (calls, closed)
+}
+
+/// The calls other than [`Plain`] ones and [`UPLOAD`], done on `list`:
+/// whether it was the close.
+#[cfg_attr(test, allow(dead_code))]
+fn run_other(list: This, op: u64, w: &[u64]) -> bool {
+    let n = w.first().map_or(0, |&n| n as usize);
+    match op {
+        RESET => {
+            // (Only whether there is an allocator is looked at.)
+            let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+            super::reset(list, allocator, w[0] as This);
+        }
+        CLOSE => {
+            super::close(list);
+            return true;
+        }
+        BARRIER => {
+            super::barrier(list, n as u32, at_or(w, 1));
+        }
+        BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+        VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
+        SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
+        BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
+        HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
+        COMPUTE_CONSTANTS => {
+            state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+        }
+        GRAPHICS_CONSTANTS => {
+            state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+        }
+        INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
+        VERTEX_BUFFERS => {
+            let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
+            state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
+        }
+        TARGETS => {
+            let mut handles = [0u64; 8];
+            let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+            for (k, h) in handles.iter_mut().enumerate().take(n) {
+                if w[1] >> k & 1 != 0 {
+                    *h = place(k);
+                }
+            }
+            let depth = if w[2] != 0 { place(n) } else { 0 };
+            state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+        }
+        CLEAR_RTV => {
+            super::clear_rtv(
+                list,
+                w[1..].as_ptr() as u64,
+                at_or(w, 1 + RECORD),
+                n as u32,
+                at(w, 1 + RECORD + 2, n),
+            );
+        }
+        CLEAR_DSV => {
+            super::clear_dsv(
+                list,
+                w[3..].as_ptr() as u64,
+                w[1] as u32,
+                Word::unword(w[2]),
+                (w[1] >> 32) as u8,
+                n as u32,
+                at(w, 3 + RECORD, n),
+            );
+        }
+        COPY_TEXTURE => {
+            let step = size_of::<CopyLocation>().div_ceil(8);
+            let boxed = (w[1] >> 32) as usize;
+            super::copy_texture_region(
+                list,
+                at_or(w, 2),
+                w[0] as u32,
+                (w[0] >> 32) as u32,
+                w[1] as u32,
+                at_or(w, 2 + step),
+                at(w, 2 + 2 * step, boxed),
+            );
+        }
+        _ => {}
+    }
+    false
 }
 
 /// The table of a list whose calls are written down: that of the others with

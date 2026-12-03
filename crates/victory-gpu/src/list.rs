@@ -142,6 +142,10 @@ struct List {
 struct Part {
     waits: Vec<ValueWait>,
     host: crate::host::HostList,
+    /// The upload memory and draw state of a list joined to this one
+    /// ([`join`]), which go with this part; a part cut at a wait has none
+    /// (they go with the list's last part).
+    own: Option<(Vec<Upload>, crate::draw::State)>,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -460,7 +464,7 @@ fn cut(this: This, wait: ValueWait) {
     }
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
-        list.earlier.push(Part { waits, host: done });
+        list.earlier.push(Part { waits, host: done, own: None });
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
@@ -469,6 +473,43 @@ fn cut(this: This, wait: ValueWait) {
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
     }
+}
+
+/// What list `next` recorded goes on after what `main` recorded, as later
+/// parts of `main` ([`cut`]): `main`'s host list so far becomes a part
+/// with its upload memory and draw state, and `main` goes on with `next`'s
+/// parts, host list, upload memory and state. `next` is left a new, closed
+/// host list for its next reset. Both are closed, and nobody records into
+/// them (a title list translated in pieces by several threads,
+/// `crate::list::thin`). Whether it was done.
+#[cfg(windows)]
+pub(crate) fn join(main: This, next: This) -> bool {
+    if main.is_null() || next.is_null() || main == next {
+        return false;
+    }
+    // SAFETY: two of our lists, neither recorded into nor submitted now.
+    let (a, b) = unsafe { (&mut *main.cast_mut().cast::<List>(), &mut *next.cast_mut().cast::<List>()) };
+    if a.host.is_none() || b.host.is_none() {
+        return false;
+    }
+    let Some(fresh) = fresh_list() else {
+        return false;
+    };
+    fresh.close();
+    let (Some(host), Some(then)) = (a.host.take(), b.host.replace(fresh)) else {
+        return false;
+    };
+    let take = |m: &std::sync::Mutex<Vec<Upload>>| std::mem::take(&mut *m.lock().unwrap_or_else(|e| e.into_inner()));
+    let state = |m: &std::sync::Mutex<crate::draw::State>| std::mem::take(&mut *m.lock().unwrap_or_else(|e| e.into_inner()));
+    let waits = std::mem::take(&mut a.gate);
+    let own = Some((take(&a.uploads), state(&a.state)));
+    a.earlier.push(Part { waits, host, own });
+    a.earlier.append(&mut b.earlier);
+    a.gate = std::mem::take(&mut b.gate);
+    a.host = Some(then);
+    *a.uploads.lock().unwrap_or_else(|e| e.into_inner()) = take(&b.uploads);
+    *a.state.lock().unwrap_or_else(|e| e.into_inner()) = state(&b.state);
+    true
 }
 
 /// Whether list `this` recorded a wait for a memory value (with waits cut
@@ -542,12 +583,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
             .map(|part| {
+                let (uploads, state) = part.own.unwrap_or_default();
                 (
                     part.waits,
                     Detached {
                         host: part.host,
-                        _uploads: Vec::new(),
-                        _state: Default::default(),
+                        _uploads: uploads,
+                        _state: state,
                     },
                 )
             })
@@ -2502,7 +2544,7 @@ fn value_written(this: This, address: u64, value: u64) {
             // The part so far keeps its waits; nothing stands before the
             // next one but this part itself.
             let waits = std::mem::take(&mut list.gate);
-            list.earlier.push(Part { waits, host: done });
+            list.earlier.push(Part { waits, host: done, own: None });
         }
         if let Some(host) = list.host.as_ref() {
             list.state
