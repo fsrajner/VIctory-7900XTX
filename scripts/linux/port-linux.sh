@@ -118,7 +118,13 @@ export VICTORY_WC_NO_BACK="${VICTORY_WC_NO_BACK-1}" VICTORY_WC_NO_BACK_MIN_KB="$
 # 2026-11-29 (az RDNA4-fork alapbeállításai): 2 GB pufferen kívüli ablak a kártya CPU-ról írható memóriájában
 # (GPU_UPLOAD heap, nincs másolat és változáslista), és 4 listafordító szál. ab2 3 pár hardveres RT-vel:
 # 49 -> 46 ms/frame (48/51/49 -> 42/46/48), a kép tiszta. Kikapcsolás: VICTORY_WINDOWS_BAR_MB=0.
-export VICTORY_WINDOWS_BAR_MB="${VICTORY_WINDOWS_BAR_MB-2048}" VICTORY_THIN_THREADS="${VICTORY_THIN_THREADS-4}"
+export VICTORY_WINDOWS_BAR_MB="${VICTORY_WINDOWS_BAR_MB-2048}" VICTORY_THIN_THREADS="${VICTORY_THIN_THREADS-8}"
+# 2026-12-03 (SMT bekapcsolva, 16 logikai mag): 8 listafordító szál, és az új kártyamemória nem vár egy saját
+# másolási sor körbefordulására (VICTORY_WAIT_RESIDENT=0). vkd3d-proton alatt a MakeResident üres, a Vulkan-memória
+# lefoglaláskor már használható; a várakozás játékmenet közben ~195 ms/s volt (főleg "shared buffer", listaszálakon,
+# kameraváltáskor csúcsosan). abn 1-1 futás, 120 s az első A-nyomás után: 4 szál + várakozás 37 ms/frame, 16% ablak
+# 40 ms felett -> 4 szál, nincs várakozás 34 ms, 11% -> 8 szál, nincs várakozás 34 ms, 5%. Vissza: =4 / =1.
+export VICTORY_WAIT_RESIDENT="${VICTORY_WAIT_RESIDENT-0}"
 # 2026-11-29 (MJ26-fork, a VIctory-NVIDIA 1788f11 nyomán): a BVH-építő tömörített méreteinek kis másolatai a
 # lista lefutása után (beküldéskor egy régebbi struktúra méretét olvasták, és a tömörítés túlírt). Csak a
 # BVH-építővel (rt preset). ab2 3 pár: 48 -> 46 ms/frame. Kikapcsolás: =0.
