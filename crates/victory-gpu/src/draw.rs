@@ -4188,7 +4188,32 @@ impl State {
         }
     }
 
-    /// The descriptors a shader reads through tables. Tables holding a
+    /// Whether a table holding a constant buffer is read where the title has it,
+/// as the other tables are, instead of made afresh in dynamic slots for each
+/// draw (`VICTORY_TABLES_IN_PLACE=1`; off: made afresh, as before).
+///
+/// Measured (run of 2026-12-03, one of each): no gain. The title writes its
+/// tables' constant buffer views anew each frame (12,000-14,000 a frame), so
+/// the title slots are made again instead (as many raw twins), at the same
+/// cost a list call (4.16 against 4.10 us). Kept off.
+///
+/// Made afresh because the host wants a constant buffer view on 256 bytes and
+/// the console only on 16. With renderer port 5 and raw twins
+/// ([`crate::port_cbv::in_place_on`]) shaders read a table's constant buffers
+/// as raw bytes through the raw twin of its slot, and the twin of a title
+/// slot that holds one is a raw view of its bytes (`make_constant`): of the
+/// title's memory where it is in place, else of a host copy that the draw
+/// brings up to date as any buffer view (`readable`). What it saves: some
+/// 4,000 tables a frame of the city, 14 us each on a list thread, nearly
+/// every indirect draw's (profile and spans of 2026-12-03). What it assumes:
+/// as for the tables without one, that the title does not write a table's
+/// slots again before the lists that read them have run.
+fn tables_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::port_cbv::in_place_on() && *ON.get_or_init(|| std::env::var_os("VICTORY_TABLES_IN_PLACE").is_some_and(|v| v == "1"))
+}
+
+/// The descriptors a shader reads through tables. Tables holding a
     /// constant buffer are made afresh for the draw in dynamic slots, with
     /// the constant data copied to upload memory when the list is
     /// submitted: the host wants constant buffers 256-byte aligned, the
@@ -4230,9 +4255,10 @@ impl State {
         let mut deciding = crate::timeline::span("tables: which are made afresh");
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        let cbv_in_place = Self::tables_in_place();
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
+            let needs_snapshot = group.has_cbv && !cbv_in_place
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
