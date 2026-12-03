@@ -18,6 +18,9 @@
 #   fidelityfx/amd_fidelityfx_framegeneration_dx12.dll (AMD FidelityFX SDK v2.4.0, lásd fidelityfx/SOURCE.txt). A játék
 #   FSR-bemeneteiből (mélység, mozgásvektorok) minden két képkocka közé egy generált kerül; ~30 fps alapnál az AMD
 #   60+ fps alapot ajánl, ezért több lehet a hiba a képen és +1 képkocka a késleltetés. Az UI is mozdulhat vele.
+#   VICTORY_FRAMEGEN_DIRECT=1: ugyanez az AMD proxy swap chain-je NÉLKÜL (lobomfz-féle). A proxy saját sora miatt a
+#   vkd3d-proton RADV-n darabolta a mi sorunkat (alap 34 -> 42 ms); így a generált képkocka a present listájában készül
+#   és azonnal megjelenik, a valódi fél képkockával később. VKD3D_SWAPCHAIN_LATENCY_FRAMES=6 (két present/frame).
 # lsfg-vk frame generation (Lossless Scaling, Vulkan-réteg; kell a Lossless.dll): VICTORY_LSFG=2 ./port-linux.sh.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -197,6 +200,9 @@ EOF
     export VICTORY_FRAMEGEN=0
 else
     export DISABLE_LSFGVK=1
+fi
+if [[ ${VICTORY_FRAMEGEN_DIRECT:-0} == 1 ]]; then
+    export VKD3D_SWAPCHAIN_LATENCY_FRAMES="${VKD3D_SWAPCHAIN_LATENCY_FRAMES:-6}"
 fi
 drv_src="$HERE/fidelityfx/amdxcffx64.dll" drv_dst="$WINEPREFIX_DIR/drive_c/windows/system32/amdxcffx64.dll"
 if [[ -f $drv_src && -d ${drv_dst%/*} ]] && ! cmp -s "$drv_src" "$drv_dst"; then cp -f "$drv_src" "$drv_dst"; fi

@@ -9906,6 +9906,10 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    /// Frame generation without the library's swap chain
+    /// ([`crate::framegen::direct`]): the lists that copy each real frame
+    /// into the back buffer after its generated one, as [`Presenter::ahead`].
+    reals: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
     /// Composes a second presented plane over the first ([`crate::compose`]).
@@ -9918,6 +9922,15 @@ struct Presenter {
 impl Presenter {
     /// Shows the back buffer (its copy was sent in the frame's place among
     /// the submissions) and counts the frame: whether it was shown.
+    /// A generated frame ([`crate::framegen::direct`]) shown at once: not
+    /// counted as a frame of the title's, nor in the pace.
+    fn show_generated(&mut self) -> bool {
+        let _showing = crate::timeline::span("the host's Present: a generated frame");
+        // SAFETY: our own live swap chain, under the presenter's lock.
+        let status = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        status == windows::Win32::Foundation::S_OK
+    }
+
     fn show(&mut self) -> bool {
         let mut showing = crate::timeline::span("the host's Present");
         // SAFETY: our own live swap chain, under the presenter's lock.
@@ -10612,7 +10625,40 @@ impl Host {
             };
             p.panel.draw(self, copy, &back, (width, height), format);
             // Frame generation's preparation, on the list before the present.
-            crate::framegen::before_present(list, p.swap_chain.as_raw(), (width, height), format);
+            let prepared = crate::framegen::before_present(list, p.swap_chain.as_raw(), (width, height), format);
+            // Without the library's swap chain: the real frame (in the back
+            // buffer, panel and all) copied into ours, the frame between the
+            // last one and it generated, and that copied into the back buffer
+            // in its place, to be shown first; the real one follows from ours.
+            let mut generated = None;
+            if let Some(made) = prepared
+                && let Some((real, made_into)) = crate::framegen::direct_textures((width, height), format)
+            {
+                use crate::framegen::HELD;
+                copy.keep(&real);
+                copy.keep(&made_into);
+                list.ResourceBarrier(&[
+                    transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(&real, HELD, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.CopyResource(&real, &back);
+                list.ResourceBarrier(&[transition(&real, D3D12_RESOURCE_STATE_COPY_DEST, HELD)]);
+                if crate::framegen::generate_direct(list, &real, &made_into, (width, height), format, made) {
+                    list.ResourceBarrier(&[
+                        transition(&made_into, HELD, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(&back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                    list.CopyResource(&back, &made_into);
+                    list.ResourceBarrier(&[transition(&made_into, D3D12_RESOURCE_STATE_COPY_SOURCE, HELD)]);
+                    generated = Some(real);
+                } else {
+                    list.ResourceBarrier(&[transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                }
+            }
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -10657,6 +10703,31 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
+            // A generated frame: shown now, and the real one half a frame
+            // later (by the pace thread), from the next back buffer.
+            if let Some(real) = generated {
+                drop(back);
+                if p.show_generated() && self.real_after(p, &real) {
+                    let now = std::time::Instant::now();
+                    let presented = match p.pace.half(now) {
+                        Some(due) if pace::wake_at(due) => {
+                            p.pace.hold(frame, due, now);
+                            true
+                        }
+                        _ => p.show(),
+                    };
+                    if !presented {
+                        return None;
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+                    #[cfg(not(feature = "diagnostics"))]
+                    return Some(false);
+                }
+                // (The generated frame alone was shown, or nothing: the next
+                // present goes on.)
+                return Some(false);
+            }
             // Ready early: held back for an even pace ([`pace`]), shown by
             // the pace thread when due, or first thing at the next present.
             let now = std::time::Instant::now();
@@ -10672,6 +10743,47 @@ impl Host {
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
+        }
+    }
+
+    /// [`crate::framegen::direct`]: after a generated frame was presented,
+    /// the real frame `real` (in [`crate::framegen::HELD`]) copied into the
+    /// back buffer that is now current, by a list sent at once; its present
+    /// is the caller's. Whether it was sent.
+    fn real_after(&self, p: &mut Presenter, real: &ID3D12Resource) -> bool {
+        use crate::framegen::HELD;
+        // SAFETY: our swap chain, lists and live textures.
+        unsafe {
+            let index = p.swap_chain.GetCurrentBackBufferIndex();
+            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                return false;
+            };
+            let finished = FINISHED.load(Ordering::Acquire);
+            let Some(slot) = p.reals.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                let list = self.new_list().ok()?;
+                list.close();
+                p.reals.push((list, 0));
+                Some(p.reals.len() - 1)
+            }) else {
+                return false;
+            };
+            let copy = &p.reals[slot].0;
+            copy.reset();
+            copy.keep(real);
+            let list = &copy.list;
+            list.ResourceBarrier(&[
+                transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(real, HELD, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+            list.CopyResource(&back, real);
+            list.ResourceBarrier(&[
+                transition(real, D3D12_RESOURCE_STATE_COPY_SOURCE, HELD),
+                transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+            ]);
+            copy.close();
+            let flown = self.execute_own(copy);
+            p.reals[slot].1 = flown;
+            flown != 0
         }
     }
 
@@ -10705,6 +10817,7 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            crate::framegen::start_direct();
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -10735,6 +10848,7 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                reals: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
                 composer: None,

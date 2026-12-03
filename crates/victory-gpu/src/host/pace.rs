@@ -107,6 +107,18 @@ impl Pace {
         (hold > 0.0).then(|| now + Duration::from_nanos(hold as u64))
     }
 
+    /// A real frame whose generated one was shown at `now`
+    /// (`crate::framegen::direct`): when it is to be shown, half the mean
+    /// time between presents later; none without a mean.
+    pub(super) fn half(&mut self, now: Instant) -> Option<Instant> {
+        let since = |at: Option<Instant>| at.map(|at| now.saturating_duration_since(at).as_nanos() as f64);
+        // (The mean brought up to date as `ready` does; what it would hold is not used.)
+        let _ = hold(&mut self.mean, since(self.ready.replace(now)), None);
+        self.stats[0] += 1;
+        let half = self.mean * 0.5;
+        (half >= LEAST_NS).then(|| now + Duration::from_nanos(half as u64))
+    }
+
     /// `frame`'s present is held until `due`.
     pub(super) fn hold(&mut self, frame: u64, due: Instant, now: Instant) {
         self.held = Some((frame, due));
