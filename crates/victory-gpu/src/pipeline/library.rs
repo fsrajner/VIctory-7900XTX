@@ -58,7 +58,29 @@ use windows::core::{HSTRING, Interface, PCWSTR};
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keeps the pipeline library and the early list in `dir` from now on.
+///
+/// With the lsfg-vk frame generation layer on the device (`VICTORY_LSFG=1`,
+/// set by `run` when the launcher turned the layer on) vkd3d-proton's
+/// library header carries another shader interface key (the layer's device
+/// extensions): the saved library would be refused and the empty one made
+/// in its place saved over it, so the next run without the layer would make
+/// every pipeline again. Such runs keep theirs in a folder of their own
+/// (`lsfg`), started from the early and slow lists of the plain one. (The
+/// driver's own cache of compiled code is shared by both.)
 pub fn use_pipeline_cache(dir: PathBuf) {
+    let dir = if std::env::var_os("VICTORY_LSFG").is_some_and(|v| v == "1") {
+        let own = dir.join("lsfg");
+        let _ = std::fs::create_dir_all(&own);
+        for name in [EARLY_FILE, SLOW_FILE] {
+            if !own.join(name).exists() {
+                let _ = std::fs::copy(dir.join(name), own.join(name));
+            }
+        }
+        tracing::info!("lsfg-vk on: host pipelines kept apart from runs without it");
+        own
+    } else {
+        dir
+    };
     let _ = DIR.set(dir);
 }
 

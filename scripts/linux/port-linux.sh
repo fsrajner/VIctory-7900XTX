@@ -18,6 +18,7 @@
 #   fidelityfx/amd_fidelityfx_framegeneration_dx12.dll (AMD FidelityFX SDK v2.4.0, lásd fidelityfx/SOURCE.txt). A játék
 #   FSR-bemeneteiből (mélység, mozgásvektorok) minden két képkocka közé egy generált kerül; ~30 fps alapnál az AMD
 #   60+ fps alapot ajánl, ezért több lehet a hiba a képen és +1 képkocka a késleltetés. Az UI is mozdulhat vele.
+# lsfg-vk frame generation (Lossless Scaling, Vulkan-réteg; kell a Lossless.dll): VICTORY_LSFG=2 ./port-linux.sh.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=/dev/null
@@ -157,6 +158,46 @@ export VICTORY_CACHE_DIR="${VICTORY_CACHE_DIR:-$(to_win "$HERE/cache-port")}"
 export VICTORY_DATA_DIR="${VICTORY_DATA_DIR:-$(to_win "$HERE/data-port")}"
 export VICTORY_FIDELITYFX_DIR="${VICTORY_FIDELITYFX_DIR:-$(to_win "$HERE/fidelityfx")}"
 export VICTORY_LOG="${VICTORY_LOG:-info}"
+# lsfg-vk (Lossless Scaling frame generation Vulkan-rétegként, a vkd3d-proton ALATT: nem nyúl a D3D12 sorunkhoz,
+# a végső képből interpolál, HUD-dal együtt): VICTORY_LSFG=2 (szorzó: 2, 3, 4). Kell hozzá a telepített lsfg-vk
+# réteg ÉS a Lossless Scaling Lossless.dll-je (Steam-en vehető; máshol: LSFGVK_DLL_PATH=<mappa vagy dll>).
+# Finomhangolás: VICTORY_LSFG_FLOW (0.25-1.0, alap 0.75), VICTORY_LSFG_PERF (alap 1: performance mód).
+# A saját profil a cache-port/lsfg-vk.toml-ba kerül (a ~/.config/lsfg-vk/conf.toml érintetlen). A victory.exe a
+# gyerekfolyamataiban kikapcsolja, és a host pipeline-okat külön tartja (cache-port/.../lsfg), mert a réteggel
+# a vkd3d-proton más kulcsú pipeline-könyvtárat ad. Nélküle (alap): DISABLE_LSFGVK=1, sosem kapcsol be magától.
+if [[ ${VICTORY_LSFG:-0} =~ ^[2-9]$ ]]; then
+    if ! ls "$HOME"/.local/share/vulkan/implicit_layer.d/VkLayer_LSFGVK*.json /usr/share/vulkan/implicit_layer.d/VkLayer_LSFGVK*.json >/dev/null 2>&1; then
+        echo "VICTORY_LSFG: nincs lsfg-vk Vulkan-réteg telepítve" >&2; exit 1
+    fi
+    if [[ -z ${LSFGVK_DLL_PATH:-} ]] && ! ls "$HOME"/.local/share/Steam/steamapps/common/"Lossless Scaling"/Lossless.dll \
+        "$HOME"/.steam/steam/steamapps/common/"Lossless Scaling"/Lossless.dll /mnt/*/SteamLibrary/steamapps/common/"Lossless Scaling"/Lossless.dll >/dev/null 2>&1; then
+        echo "VICTORY_LSFG: nem találom a Lossless.dll-t (Lossless Scaling); LSFGVK_DLL_PATH=<útvonal> megadható" >&2; exit 1
+    fi
+    lsfg_conf="$HERE/cache-port/lsfg-vk.toml"
+    cat >"$lsfg_conf" <<EOF
+version = 2
+
+[global]
+allow_fp16 = true
+log_level = "info"
+
+[[profile]]
+active_in = [ "victory.exe", "wine64-preloader", "wine-preloader" ]
+flow_scale = ${VICTORY_LSFG_FLOW:-0.75}
+multiplier = ${VICTORY_LSFG}
+name = "VIctory"
+override_present_mode = true
+pacing_mode = "vsync"
+performance_mode = $([[ ${VICTORY_LSFG_PERF:-1} == 1 ]] && echo true || echo false)
+preserve_swapchain_image_count = false
+EOF
+    unset DISABLE_LSFGVK
+    export LSFGVK_CONFIG="$lsfg_conf" LSFGVK_PROFILE=VIctory
+    # Az FSR3 frame generation és ez együtt nem kell.
+    export VICTORY_FRAMEGEN=0
+else
+    export DISABLE_LSFGVK=1
+fi
 drv_src="$HERE/fidelityfx/amdxcffx64.dll" drv_dst="$WINEPREFIX_DIR/drive_c/windows/system32/amdxcffx64.dll"
 if [[ -f $drv_src && -d ${drv_dst%/*} ]] && ! cmp -s "$drv_src" "$drv_dst"; then cp -f "$drv_src" "$drv_dst"; fi
 dc_src="$HERE/tools/d3dcompiler/d3dcompiler_47.dll" dc_dst="$WINEPREFIX_DIR/drive_c/windows/system32/d3dcompiler_47.dll"

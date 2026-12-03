@@ -54,6 +54,22 @@ pub fn run(
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // lsfg-vk (Lossless Scaling's frame generation as a Vulkan layer; the
+    // launcher's VICTORY_LSFG names a profile in LSFGVK_PROFILE) for this
+    // process alone. The Windows-side environment set here is what Wine
+    // hands our children (probes, helpers): they have no swap chain, and the
+    // layer would only cost them. This process's own Unix environment, which
+    // the Vulkan loader and the layer read, stays as it was. VICTORY_LSFG=1
+    // keeps the host pipelines apart (`victory_gpu` pipeline library).
+    // (From lobomfz/VIctory-xmem 6b61e3b77.)
+    if std::env::var_os("LSFGVK_PROFILE").is_some() {
+        // SAFETY: the first thing `run` does, before any thread of ours is started.
+        unsafe {
+            std::env::set_var("DISABLE_LSFGVK", "1");
+            std::env::remove_var("LSFGVK_PROFILE");
+            std::env::set_var("VICTORY_LSFG", "1");
+        }
+    }
     if execute {
         check_cpu_features()?;
     }
