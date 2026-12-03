@@ -13,6 +13,7 @@
 #   safe    RT + FSR 4, a fork "-Safe" módja (az újabb gyorsítások nélkül)
 #   noRT    FSR 4, ray tracing nélkül
 # Környezet: minden VICTORY_* átmegy (a preset csak az üres értékeket tölti ki).
+# Teljes képernyő gamescope-pal: VICTORY_GAMESCOPE=1 ./port-linux.sh (részletek lent, a gamescope-blokknál).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=/dev/null
@@ -41,6 +42,22 @@ case $preset in
     -h | --help | help) awk 'NR > 1 && /^#/ { print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     *) echo "Ismeretlen preset: $preset (port-linux.sh --help)" >&2; exit 2 ;;
 esac
+
+# Teljes képernyő gamescope-pal (VICTORY_GAMESCOPE=1): a játék egy beágyazott gamescope-ban fut, amely a
+# monitoron teljes képernyős (-f), a játék ablaka pedig kitölti a gamescope képernyőjét (VICTORY_FULLSCREEN=1).
+#   VICTORY_GAMESCOPE_SIZE=3840x2160   a gamescope belső képernyője (a játék ennyit lát; a monitorra skáláz)
+#   VICTORY_GAMESCOPE_ARGS="..."       további gamescope-kapcsolók, pl. "--adaptive-sync" vagy "-W 2560 -H 1440"
+#   VICTORY_GAMESCOPE_HDR=itm          HDR-kijelzőn: a gamescope az SDR-képből becsült HDR-t ad (inverz
+#                                      tónusleképezés). Valódi HDR nincs: a játéknak SDR-kimenetet jelentünk.
+if [[ ${VICTORY_GAMESCOPE:-0} == 1 && -z ${VICTORY_IN_GAMESCOPE:-} ]]; then
+    command -v gamescope >/dev/null || { echo "VICTORY_GAMESCOPE=1, de nincs gamescope a PATH-on" >&2; exit 1; }
+    gs_size=${VICTORY_GAMESCOPE_SIZE:-3840x2160}
+    gs=(gamescope -f -w "${gs_size%x*}" -h "${gs_size#*x}")
+    [[ ${VICTORY_GAMESCOPE_HDR:-0} == itm ]] && gs+=(--hdr-enabled --hdr-itm-enabled)
+    read -r -a gs_extra <<<"${VICTORY_GAMESCOPE_ARGS:-}"
+    export VICTORY_IN_GAMESCOPE=1 VICTORY_FULLSCREEN="${VICTORY_FULLSCREEN-1}"
+    exec "${gs[@]}" "${gs_extra[@]}" -- "$HERE/$(basename "${BASH_SOURCE[0]}")" "$preset"
+fi
 
 export WINEPREFIX="$WINEPREFIX_DIR" GAMEID=0 PROTONFIXES_DISABLE=1
 export PROTONPATH="${PROTONPATH:-$PROTONPATH_RUN}"

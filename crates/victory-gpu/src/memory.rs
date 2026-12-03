@@ -199,6 +199,9 @@ struct Memory {
     /// work named by a key of [`HostList::first_use`] that is done for all of
     /// them, and the earliest piece that did it ([`Memory::claim`]).
     pieces: HashMap<usize, (usize, usize, u64)>,
+    /// Pages `[first, end)` found the title's by one question for the run
+    /// ([`Memory::ask_ahead`]), while they are given places.
+    known: (u64, u64),
     claimed: HashMap<usize, HashMap<usize, usize>>,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
@@ -278,16 +281,61 @@ fn keep_refused() -> bool {
 /// earlier piece of the same recording ([`Memory::claim`]).
 static HELD: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 
-/// Times one [`ready`] from asking for the lock to letting go of it.
+/// Since the last line, of the work held in [`ready`]: questions whether a
+/// page is the title's ([`Memory::possible`]) and nanoseconds in its two
+/// parts (committed, write-watched); write-watch questions of
+/// [`Memory::bring`] and nanoseconds; pages taken from title memory there and
+/// nanoseconds; arenas made and nanoseconds (in [`ready`], and off it).
+static FINE: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+
+fn fine(i: usize, n: u64, since: std::time::Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    FINE[i].fetch_add(n, Relaxed);
+    FINE[i + 1].fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+}
+
+/// The stages of [`ready`] held, as timed ([`Held_::mark`]).
+const STAGE_NAMES: [&str; 11] = [
+    "a new frame's looks",
+    "new arenas",
+    "constants named",
+    "whether a page is the title's",
+    "a packed structure",
+    "every copy brought up for a root view",
+    "a written view's 4 MiB",
+    "a view's pages",
+    "the heap's run of views",
+    "every copy brought up",
+    "the rest",
+];
+const REST: usize = 10;
+
+/// Since the last line, per stage of [`ready`]: nanoseconds in all, and the
+/// most in one call.
+static STAGES: [[std::sync::atomic::AtomicU64; 2]; 11] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 11];
+
+/// Times one [`ready`] from asking for the lock to letting go of it, and the
+/// stages held.
 #[allow(non_camel_case_types)]
 struct Held_ {
     asked: std::time::Instant,
     got: std::time::Instant,
+    last: std::time::Instant,
+    stages: [u64; 11],
 }
 
 impl Held_ {
     fn begin(asked: std::time::Instant) -> Held_ {
-        Held_ { asked, got: std::time::Instant::now() }
+        let got = std::time::Instant::now();
+        Held_ { asked, got, last: got, stages: [0; 11] }
+    }
+
+    /// The time since the last mark was spent in `stage`.
+    fn mark(&mut self, stage: usize) {
+        let now = std::time::Instant::now();
+        self.stages[stage] += now.duration_since(self.last).as_nanos() as u64;
+        self.last = now;
     }
 }
 
@@ -301,6 +349,13 @@ impl Drop for Held_ {
         HELD[2].fetch_add(held, Relaxed);
         HELD[3].fetch_max(waited, Relaxed);
         HELD[4].fetch_max(held, Relaxed);
+        self.mark(REST);
+        for (s, &ns) in STAGES.iter().zip(&self.stages) {
+            if ns != 0 {
+                s[0].fetch_add(ns, Relaxed);
+                s[1].fetch_max(ns, Relaxed);
+            }
+        }
     }
 }
 
@@ -323,6 +378,33 @@ pub(crate) fn line(frames: f64) {
         h[6],
         h[7],
         h[8] as f64 / frames
+    );
+    let stages: Vec<String> = STAGES
+        .iter()
+        .zip(STAGE_NAMES)
+        .map(|(s, name)| {
+            let (all, most) = (s[0].swap(0, Relaxed), s[1].swap(0, Relaxed));
+            format!("{name} {:.2} ({:.1})", all as f64 / 1e6 / frames, most as f64 / 1e6)
+        })
+        .collect();
+    tracing::info!("title memory by address held, ms per frame (the most in one call): {}", stages.join("; "));
+    let f: Vec<u64> = FINE.iter().map(|s| s.swap(0, Relaxed)).collect();
+    let ms = |ns: u64| ns as f64 / 1e6 / frames;
+    tracing::info!(
+        "title memory by address held, per frame: {:.1} pages asked whether the title's, {:.2} ms committed + {:.2} ms write-watched; \
+         {:.1} write-watch questions bringing pages, {:.2} ms; {:.1} pages taken from title memory, {:.2} ms; \
+         {:.2} arenas made held, {:.2} ms; {:.2} made ahead, {:.2} ms (VICTORY_BVH_ARENAS_AHEAD)",
+        f[0] as f64 / frames,
+        ms(f[1]),
+        ms(f[11]),
+        f[2] as f64 / frames,
+        ms(f[3]),
+        f[4] as f64 / frames,
+        ms(f[5]),
+        f[6] as f64 / frames,
+        ms(f[7]),
+        f[8] as f64 / frames,
+        ms(f[9])
     );
 }
 
@@ -348,6 +430,37 @@ pub(crate) fn pieces_done(recording: usize) {
 
 /// Frames a split recording's pieces are known at most ([`piece`]).
 const PIECE_FRAMES: u64 = 16;
+
+/// Arenas made ahead ([`Memory::ahead`]): their memory and copy. Making one
+/// held the lock 20 to 70 ms as the world appeared and at camera cuts, three
+/// or four in a row (run h34), with every list that builds waiting.
+static AHEAD: Mutex<Vec<(usize, Arc<Shadow>)>> = Mutex::new(Vec::new());
+const AHEAD_MOST: usize = 1;
+static MAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `VICTORY_BVH_ARENAS_AHEAD=1`: arenas are made ahead ([`Memory::ahead`]);
+/// otherwise when needed, holding the lock. Off: making one elsewhere held
+/// Wine's lock over all virtual memory meanwhile, and the questions asked
+/// holding ours waited for it (a page's committed question 6 -> 52 us, its
+/// write watch 37 -> 108 us in the heaviest frame; no gain, run h35).
+fn arenas_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_ARENAS_AHEAD").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_BVH_ASK_RUNS=0`: whether pages are the title's is asked a page
+/// at a time ([`Memory::ask_ahead`]).
+fn ask_runs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_ASK_RUNS").is_none_or(|v| v != "0"))
+}
+
+/// Upload memory for an arena, and its copy.
+fn make_arena() -> Option<(usize, Arc<Shadow>)> {
+    let at = crate::upload::reserve(ARENA as usize)?;
+    let shadow = crate::shadow::by_address(at as u64, ARENA)?;
+    Some((at, shadow))
+}
 
 /// What a draw binds.
 pub(crate) struct Ready {
@@ -396,6 +509,7 @@ impl Memory {
             refused_since: 0,
             pieces: HashMap::new(),
             claimed: HashMap::new(),
+            known: (0, 0),
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -488,9 +602,16 @@ impl Memory {
         if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 || self.refused.contains(&page) {
             return false;
         }
+        if (self.known.0..self.known.1).contains(&page) {
+            return true;
+        }
         let at = (page * PAGE) as usize;
-        let ours = crate::texture::committed(at as *const u8, PAGE as usize)
-            && crate::watch::writes(at, at + PAGE as usize, true).is_some();
+        let asked = std::time::Instant::now();
+        let committed = crate::texture::committed(at as *const u8, PAGE as usize);
+        fine(0, 1, asked);
+        let watched = std::time::Instant::now();
+        let ours = committed && crate::watch::writes(at, at + PAGE as usize, true).is_some();
+        FINE[11].fetch_add(watched.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if !ours {
             self.refused.insert(page);
             self.stats.unknown += 1;
@@ -595,16 +716,46 @@ impl Memory {
 
     /// Another arena's pages.
     fn another(&mut self) -> bool {
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
-            return false;
+        let ahead = AHEAD.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let (at, shadow) = match ahead {
+            Some(made) => made,
+            None => {
+                let making = std::time::Instant::now();
+                let Some(made) = make_arena() else {
+                    return false;
+                };
+                fine(6, 1, making);
+                made
+            }
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        let Some(n) = self.number(shadow) else {
             return false;
         };
         self.arenas.push((n, at));
         // The lowest first.
         self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
         true
+    }
+
+    /// With [`AHEAD`]: when it runs low on free pages, another arena is made
+    /// on a thread of its own, off the lock.
+    fn ahead(&self) {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        let low = self.free.len() < 2 * SPARE && self.pages.len() + self.free.len() + 2 * (ARENA / PAGE) as usize <= MOST;
+        if !low || !arenas_ahead() || AHEAD.lock().unwrap_or_else(|e| e.into_inner()).len() >= AHEAD_MOST || MAKING.swap(true, AcqRel) {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("victory-arenas".into()).spawn(|| {
+            let making = std::time::Instant::now();
+            if let Some(made) = make_arena() {
+                fine(8, 1, making);
+                AHEAD.lock().unwrap_or_else(|e| e.into_inner()).push(made);
+            }
+            MAKING.store(false, std::sync::atomic::Ordering::Release);
+        });
+        if spawned.is_err() {
+            MAKING.store(false, Relaxed);
+        }
     }
 
     /// `page` is held at `at` in the arena that is `copy`.
@@ -727,23 +878,74 @@ impl Memory {
     /// they were taken goes into the arenas.
     fn ready(&mut self, address: u64, len: u64) {
         let first = address / PAGE;
+        let ahead = self.ask_ahead(first, (address + len.max(1)).div_ceil(PAGE));
         let mut end = first;
         while end * PAGE < address + len && self.map(end) {
             end += 1;
         }
-        self.bring(first, end);
+        self.known = (0, 0);
+        self.bring_with(first, end, ahead);
+    }
+
+    /// Where a page of `[first, end)` has no place yet: one question for the
+    /// run whether it is all the title's ([`Memory::possible`] asks a page at
+    /// a time), and if it is, the write watch's answer, for
+    /// [`Memory::bring_with`] to take the pages by. A page's questions cost 6
+    /// to 50 us (committed) and 37 to 110 us (watched) under Wine with the
+    /// lock held, and bringing it asked the watch again: 700 to 1,400 pages a
+    /// frame as the world appeared, 230 ms (run h35).
+    /// `VICTORY_BVH_ASK_RUNS=0`: a page at a time, as before.
+    fn ask_ahead(&mut self, first: u64, end: u64) -> Option<(u64, Vec<(usize, u64)>)> {
+        if !ask_runs()
+            || first < 0x1_0000
+            || end <= first
+            || end >= u64::from(MEMORY_PAGES) - 1
+            || (first..end).all(|page| self.copy_of(page).is_some())
+            || (first..end).any(|page| self.refused.contains(&page))
+        {
+            return None;
+        }
+        let (at, len) = ((first * PAGE) as usize, ((end - first) * PAGE) as usize);
+        let asked = std::time::Instant::now();
+        let committed = crate::texture::committed(at as *const u8, len);
+        fine(0, 1, asked);
+        if !committed {
+            return None;
+        }
+        let watched = std::time::Instant::now();
+        let answer = crate::watch::writes(at, at + len, true);
+        FINE[11].fetch_add(watched.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        if answer.is_some() {
+            self.known = (first, end);
+        }
+        answer
     }
 
     /// Takes the pages `[first, end)` that are in arenas from title memory
     /// where it wrote them.
     fn bring(&mut self, first: u64, end: u64) {
+        self.bring_with(first, end, None);
+    }
+
+    /// [`Memory::bring`], with the write watch's answer for the pages if it
+    /// was just asked ([`Memory::ask_ahead`]).
+    fn bring_with(&mut self, first: u64, end: u64, ahead: Option<(u64, Vec<(usize, u64)>)>) {
         // Once a frame: the builder names the same pages list after list.
         let frame = self.frame;
         if !(first..end).any(|page| self.pages.get(&page).is_some_and(|h| h.looked != frame)) {
             return;
         }
         let started = std::time::Instant::now();
-        let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        let answer = match ahead {
+            Some(answer) => Some(answer),
+            None => {
+                let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+                fine(2, 1, started);
+                answer
+            }
+        };
+        let taking = std::time::Instant::now();
+        let mut taken = 0;
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
@@ -762,6 +964,7 @@ impl Memory {
                 continue;
             }
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
+            taken += 1;
             let shadow = &self.copies[held.copy];
             let base = held.at - shadow.span().0 as usize;
             let mut title = [0u8; PIECE];
@@ -777,6 +980,7 @@ impl Memory {
                 shadow.resend(base, base + PAGE as usize);
             }
         }
+        fine(4, taken, taking);
         self.stats.micros += started.elapsed().as_micros() as u64;
     }
 
@@ -1240,7 +1444,7 @@ pub(crate) fn ready(
     let locking = crate::timeline::span("memory: waiting for its lock");
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     locking.end();
-    let _held = Held_::begin(asked);
+    let mut timing = Held_::begin(asked);
     let mut stage = crate::timeline::span("memory held: a new frame's looks");
     if guard.is_none() {
         *guard = Memory::new();
@@ -1282,8 +1486,13 @@ pub(crate) fn ready(
     if builds && size_copies() && asks_size(written, constants, threads) {
         SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(written[0] / 4096);
     }
+    timing.mark(0);
     stage.next("memory held: new arenas");
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    if builds {
+        m.ahead();
+    }
+    timing.mark(1);
     stage.next("memory held: pages named");
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
@@ -1318,22 +1527,29 @@ pub(crate) fn ready(
         }
     }
     constants_span.end();
+    timing.mark(2);
     let mut came = [held(m) - before, 0, 0, 0];
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
+        timing.mark(REST);
         // (Several structures to a page.)
         let mut packed = false;
         let root_key = usize::MAX - (3 << 33) - (at >> 8) as usize;
         let root = builds && list.first_use(root_key) && crate::shadow::in_buffer(at, 1).is_none();
         if root && m.claim(list, root_key) && {
             let _possible = crate::timeline::span("memory held: whether a page is the title's");
-            m.possible(at / PAGE)
+            timing.mark(REST);
+            let possible = m.possible(at / PAGE);
+            timing.mark(3);
+            possible
         } {
             // What it needs, as far as it is known now; the rest when the
             // list is submitted ([`Memory::land`]).
             let packing = crate::timeline::span("memory held: a packed structure");
             if let Some((len, _)) = m.packed_at(at) {
                 packed = true;
-                for page in at / PAGE..=(at + len - 1) / PAGE {
+                let (first, end) = (at / PAGE, (at + len - 1) / PAGE + 1);
+                let ahead = m.ask_ahead(first, end);
+                for page in first..end {
                     let new = m.copy_of(page).is_none();
                     if m.map(page)
                         && new
@@ -1342,9 +1558,11 @@ pub(crate) fn ready(
                         held.theirs = true;
                     }
                 }
-                m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
+                m.known = (0, 0);
+                m.bring_with(first, end, ahead);
             }
             packing.end();
+            timing.mark(4);
             list.defer_host(move || {
                 if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                     m.land(at);
@@ -1352,7 +1570,9 @@ pub(crate) fn ready(
             });
             let _bringing = crate::timeline::span("memory held: every copy brought up, for a root view");
             m.bring_up(list);
+            timing.mark(5);
         }
+        timing.mark(REST);
         let written_key = usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize;
         if builds && written.contains(&at) && list.first_use(written_key) {
             let _built = crate::timeline::span("memory held: a written view's 4 MiB");
@@ -1376,6 +1596,7 @@ pub(crate) fn ready(
                     came[1] += held(m).saturating_sub(before);
                 }
             }
+            timing.mark(6);
         }
         if packed || !named(m, 2, at) {
             continue;
@@ -1393,6 +1614,7 @@ pub(crate) fn ready(
                 came[2] += held(m).saturating_sub(before);
             }
         }
+        timing.mark(7);
     }
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
@@ -1416,6 +1638,7 @@ pub(crate) fn ready(
         heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
     }
     m.heaps.insert(key, (base, m.copies.len() as u32));
+    timing.mark(8);
     // Every copy by every list that has come to by-address memory, whoever
     // numbered it: an arena another list made while this one was being
     // recorded was brought up to date by that list's submission alone, which
@@ -1428,6 +1651,7 @@ pub(crate) fn ready(
         m.bring_up(list);
         HELD[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    timing.mark(9);
     stage.next("memory held: the rest");
     if first_read {
         list.keep(&m.faults.0);
