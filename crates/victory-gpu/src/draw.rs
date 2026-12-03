@@ -681,6 +681,9 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// What the dynamic slots of its tables show, held until they are given
+    /// back ([`crate::descriptor::host::Hold`]).
+    hold: crate::descriptor::host::Hold,
 }
 
 impl Drop for State {
@@ -706,6 +709,7 @@ impl State {
             && crate::host::host().is_some_and(|host| host.submitted_work_complete());
         crate::descriptor::host::HostHeap::release_all(&self.dynamic, confirmed);
         self.dynamic.clear();
+        self.hold.release();
     }
 
     /// The list's submission has run (submissions are waited for): the
@@ -4203,6 +4207,20 @@ impl State {
     /// layout (`descriptor::host::half_view`): the title's own slot keeps
     /// the title's format for the shaders that read it as floats.
     pub(crate) fn tables(
+        &mut self,
+        list: &HostList,
+        plan: &TablePlan,
+        half: &[(u8, u32)],
+        compute: bool,
+    ) -> Few<(u8, u32), 16> {
+        crate::descriptor::host::hold_begin(std::mem::take(&mut self.hold));
+        let made = self.tables_held(list, plan, half, compute);
+        self.hold = crate::descriptor::host::hold_end();
+        made
+    }
+
+    /// [`State::tables`], with what its dynamic slots show held by the list.
+    fn tables_held(
         &mut self,
         list: &HostList,
         plan: &TablePlan,

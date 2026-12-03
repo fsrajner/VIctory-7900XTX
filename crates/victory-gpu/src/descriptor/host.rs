@@ -547,6 +547,60 @@ pub(crate) fn flip_now() {
     let _ = super::with_view_heap(HostHeap::texture_slots_flip);
 }
 
+/// What the dynamic slots of the tables a list makes show, held by the list
+/// until its submission has run (`crate::draw::State`'s tables, given back
+/// with its slots) instead of by each slot: a slot's own hold took its lock,
+/// swapped the resource and queued the old one to be let go, some 60,000
+/// times a frame, and was 7 % of the list threads' time
+/// (`VICTORY_TABLE_HOLD`, on; 0: by the slots, as before; A/B-able).
+#[derive(Default)]
+pub(crate) struct Hold {
+    seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    refs: Vec<ID3D12Resource>,
+}
+
+impl Hold {
+    /// Lets go of what it holds (queued until the submissions begun so far
+    /// have run, as a slot's hold is).
+    pub(crate) fn release(&mut self) {
+        self.seen.clear();
+        crate::host::retire_resources(std::mem::take(&mut self.refs));
+    }
+}
+
+thread_local! {
+    /// The hold of the list whose tables this thread is making.
+    static HOLD: std::cell::RefCell<Option<Hold>> = const { std::cell::RefCell::new(None) };
+}
+
+/// From here on, on this thread, what dynamic slots show is held by `hold`
+/// ([`Hold`]), until [`hold_end`].
+pub(crate) fn hold_begin(hold: Hold) {
+    let on = crate::toggled!("VICTORY_TABLE_HOLD") && !reclaim_dynamic();
+    HOLD.with_borrow_mut(|h| *h = on.then_some(hold));
+}
+
+/// The hold [`hold_begin`] was given, with what was added to it.
+pub(crate) fn hold_end() -> Hold {
+    HOLD.with_borrow_mut(Option::take).unwrap_or_default()
+}
+
+/// `resource` held by the list whose tables this thread is making; given
+/// back if none is.
+fn held_by_list(resource: Option<ID3D12Resource>) -> Result<(), Option<ID3D12Resource>> {
+    HOLD.with_borrow_mut(|h| {
+        let Some(h) = h.as_mut() else {
+            return Err(resource);
+        };
+        if let Some(r) = resource
+            && h.seen.insert(windows::core::Interface::as_raw(&r) as usize)
+        {
+            h.refs.push(r);
+        }
+        Ok(())
+    })
+}
+
 /// [`HostHeap::texture_slots_stuck`] since the start: looks, slots found
 /// showing an older view from a smaller level, of them found so a second
 /// later too (made due again), the most at one look.
@@ -3388,6 +3442,26 @@ impl HostHeap {
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         self.note_release_view(index, 0);
+        // A dynamic slot of a table a list makes (`crate::draw`'s tables):
+        // the list holds what it shows until its submission has run
+        // ([`Hold`]), once per resource, instead of the slot.
+        let resource = if index >= self.count {
+            match held_by_list(resource) {
+                Ok(()) => {
+                    // What the slot held from before is let go, once.
+                    if let Some(slot) = self.kept.get(index as usize) {
+                        let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        if let Some(old) = old {
+                            crate::host::retire_resource(old);
+                        }
+                    }
+                    return;
+                }
+                Err(resource) => resource,
+            }
+        } else {
+            resource
+        };
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
