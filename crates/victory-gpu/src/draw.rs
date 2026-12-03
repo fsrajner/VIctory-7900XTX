@@ -4209,6 +4209,7 @@ impl State {
         half: &[(u8, u32)],
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        let mut deciding = crate::timeline::span("tables: which are made afresh");
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -4253,12 +4254,14 @@ impl State {
                 );
             }
         }
+        deciding.next("tables: entries read where the title has them");
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
                 self.table_entry(list, &group.entries[e], compute);
             }
         }
+        deciding.end();
         let mut made = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
@@ -4312,6 +4315,7 @@ impl State {
                 continue;
             }
             // The table and what its entries hold (record words).
+            let mut keying = crate::timeline::span("tables: a fresh table's key (its records hashed)");
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
@@ -4328,6 +4332,7 @@ impl State {
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            keying.next("tables: a fresh table made before in this list, brought up to date");
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
@@ -4379,6 +4384,7 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
+            keying.next("tables: a new fresh table, all of it");
             let Some(first) = self.reserve_dynamic(host, n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
