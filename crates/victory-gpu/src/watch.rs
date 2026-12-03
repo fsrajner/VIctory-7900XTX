@@ -2190,6 +2190,7 @@ fn placeholder_asked(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    crate::memory::title_memory_moved(at, len);
     forget_holes(at, len);
     if len == 0 || !known_holes() {
         return;
@@ -3916,6 +3917,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::memory::title_memory_moved(at, len);
     forget_holes(at, len);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));

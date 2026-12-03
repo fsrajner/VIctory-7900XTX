@@ -18,6 +18,7 @@ static WATCHED: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
 
 /// `[at, at + len)` was reserved write-watched (`MEM_WRITE_WATCH`).
 pub fn memory_watched(at: usize, len: usize) {
+    crate::memory::title_memory_moved(at, len);
     if len != 0 {
         WATCHED.write().unwrap_or_else(|e| e.into_inner()).insert(at, at.saturating_add(len));
     }

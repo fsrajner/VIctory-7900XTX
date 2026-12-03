@@ -189,8 +189,17 @@ struct Memory {
     heaps: HashMap<usize, (u32, u32)>,
     /// The frame the faults were last read in.
     frame: u64,
-    /// Pages asked for this frame that are not the title's memory.
+    /// Pages asked for that are not the title's memory, and when that was
+    /// last cleared: the frame ([`keep_refused`]).
     refused: std::collections::HashSet<u64>,
+    refused_since: u64,
+    /// Lists of ours one recording was split into, translated at once on
+    /// several threads and run in order ([`crate::list::thin`]), by host list:
+    /// the recording, the piece's place, and the frame then. Per recording:
+    /// work named by a key of [`HostList::first_use`] that is done for all of
+    /// them, and the earliest piece that did it ([`Memory::claim`]).
+    pieces: HashMap<usize, (usize, usize, u64)>,
+    claimed: HashMap<usize, HashMap<usize, usize>>,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -229,6 +238,116 @@ struct Stats {
 unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+
+/// Title memory allocated, mapped, remapped or watched since the frame's
+/// looks last took them (up to [`MOVED_MOST`]; more: all pages refused as
+/// not the title's are asked about again), and whether there were more.
+static MOVED: Mutex<(Vec<(u64, u64)>, bool)> = Mutex::new((Vec::new(), false));
+const MOVED_MOST: usize = 4096;
+
+/// The runtime changed what title memory there is at `[at, at + len)`: pages
+/// there refused as not the title's are asked about again ([`keep_refused`]).
+pub(crate) fn title_memory_moved(at: usize, len: usize) {
+    let mut moved = MOVED.lock().unwrap_or_else(|e| e.into_inner());
+    if moved.0.len() < MOVED_MOST {
+        moved.0.push((at as u64 / PAGE, (at as u64 + len as u64).div_ceil(PAGE)));
+    } else {
+        moved.1 = true;
+    }
+}
+
+/// Frames a page refused as not the title's stays refused at most, while no
+/// title memory around it changes ([`keep_refused`]).
+const REFUSED_FRAMES: u64 = 32;
+
+/// Whether pages refused as not the title's stay refused until title memory
+/// there changes ([`title_memory_moved`]), or for [`REFUSED_FRAMES`]
+/// (`VICTORY_BVH_KEEP_REFUSED=0`: a frame, as before). 130 a frame were
+/// asked about again every frame (each a query of the host's memory and of
+/// the write watch, ~30 us under Wine), with title memory by address held:
+/// every other list waited meanwhile.
+fn keep_refused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_KEEP_REFUSED").is_none_or(|v| v != "0"))
+}
+
+/// Since the last line: calls of [`ready`], nanoseconds waiting for
+/// [`MEMORY`] and holding it, the longest wait and hold, and lists that
+/// brought every copy up ([`Memory::bring_up`]).
+/// Then frames that cleared the pages refused, frames, and work left to an
+/// earlier piece of the same recording ([`Memory::claim`]).
+static HELD: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// Times one [`ready`] from asking for the lock to letting go of it.
+#[allow(non_camel_case_types)]
+struct Held_ {
+    asked: std::time::Instant,
+    got: std::time::Instant,
+}
+
+impl Held_ {
+    fn begin(asked: std::time::Instant) -> Held_ {
+        Held_ { asked, got: std::time::Instant::now() }
+    }
+}
+
+impl Drop for Held_ {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let waited = self.got.duration_since(self.asked).as_nanos() as u64;
+        let held = self.got.elapsed().as_nanos() as u64;
+        HELD[0].fetch_add(1, Relaxed);
+        HELD[1].fetch_add(waited, Relaxed);
+        HELD[2].fetch_add(held, Relaxed);
+        HELD[3].fetch_max(waited, Relaxed);
+        HELD[4].fetch_max(held, Relaxed);
+    }
+}
+
+/// For the frame-rate line: how long title memory by address was waited for
+/// and held ([`ready`]).
+pub(crate) fn line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let h: Vec<u64> = HELD.iter().map(|s| s.swap(0, Relaxed)).collect();
+    if h[0] == 0 {
+        return;
+    }
+    tracing::info!(
+        "title memory by address, per frame: {:.0} dispatches made it ready, waiting {:.2} ms for its lock and holding it {:.2} ms (all threads); the longest wait {:.2} ms, hold {:.2} ms; {:.1} lists brought every copy up; the pages refused were cleared in {} of {} frames (VICTORY_BVH_KEEP_REFUSED); {:.0} left to an earlier piece of a split list",
+        h[0] as f64 / frames,
+        h[1] as f64 / 1e6 / frames,
+        h[2] as f64 / 1e6 / frames,
+        h[3] as f64 / 1e6,
+        h[4] as f64 / 1e6,
+        h[5] as f64 / frames,
+        h[6],
+        h[7],
+        h[8] as f64 / frames
+    );
+}
+
+/// `list` translates piece `index` of `recording` (by address), which is
+/// split into lists of ours translated at once and run in order: what an
+/// earlier piece made ready is not made ready again ([`Memory::claim`]).
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn piece(list: &HostList, recording: usize, index: usize) {
+    if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let frame = crate::frame::current();
+        m.pieces.insert(std::ptr::from_ref(list) as usize, (recording, index, frame));
+    }
+}
+
+/// The pieces of `recording` are translated ([`piece`]).
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn pieces_done(recording: usize) {
+    if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.pieces.retain(|_, &mut (r, ..)| r != recording);
+        m.claimed.remove(&recording);
+    }
+}
+
+/// Frames a split recording's pieces are known at most ([`piece`]).
+const PIECE_FRAMES: u64 = 16;
 
 /// What a draw binds.
 pub(crate) struct Ready {
@@ -274,6 +393,9 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            refused_since: 0,
+            pieces: HashMap::new(),
+            claimed: HashMap::new(),
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -326,6 +448,35 @@ impl Memory {
         }
         // SAFETY: an entry of the directory.
         ((unsafe { self.entry(page).read() } & !MEMORY_READ_ONLY) as usize).checked_sub(1)
+    }
+
+    /// Whether the work `key` names ([`HostList::first_use`], asked first) is
+    /// to be done for `list`: unless `list` is a piece of a split recording
+    /// ([`piece`]) and an earlier piece, or this one's list before a cut, did
+    /// it. Those run before it, and the work is of title memory for the
+    /// frame, or deferred to their submission.
+    fn claim(&mut self, list: &HostList, key: usize) -> bool {
+        if self.pieces.is_empty() {
+            return true;
+        }
+        let Some(&(recording, index, _)) = self.pieces.get(&(std::ptr::from_ref(list) as usize)) else {
+            return true;
+        };
+        let claims = self.claimed.entry(recording).or_default();
+        match claims.get_mut(&key) {
+            Some(by) if *by <= index => {
+                HELD[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            }
+            Some(by) => {
+                *by = index;
+                true
+            }
+            None => {
+                claims.insert(key, index);
+                true
+            }
+        }
     }
 
     /// Whether `page` can be given a place: in the directory, not turned down
@@ -1085,9 +1236,12 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
+    let asked = std::time::Instant::now();
     let locking = crate::timeline::span("memory: waiting for its lock");
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     locking.end();
+    let _held = Held_::begin(asked);
+    let mut stage = crate::timeline::span("memory held: a new frame's looks");
     if guard.is_none() {
         *guard = Memory::new();
     }
@@ -1095,7 +1249,22 @@ pub(crate) fn ready(
     let frame = crate::frame::current();
     if m.frame != frame {
         m.frame = frame;
-        m.refused.clear();
+        let (ranges, overflow) = std::mem::take(&mut *MOVED.lock().unwrap_or_else(|e| e.into_inner()));
+        if !keep_refused() || overflow || frame.wrapping_sub(m.refused_since) >= REFUSED_FRAMES {
+            m.refused.clear();
+            m.refused_since = frame;
+            HELD[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if !ranges.is_empty() && !m.refused.is_empty() {
+            m.refused.retain(|page| !ranges.iter().any(|&(first, end)| (first..end).contains(page)));
+        }
+        HELD[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !m.pieces.is_empty() {
+            // (A split whose pieces were never all done: its lists of ours
+            // go to other recordings.)
+            m.pieces.retain(|_, p| frame.wrapping_sub(p.2) < PIECE_FRAMES);
+            let pieces = &m.pieces;
+            m.claimed.retain(|r, _| pieces.values().any(|p| p.0 == *r));
+        }
         m.take_faults();
         m.look_again();
         m.report();
@@ -1113,46 +1282,55 @@ pub(crate) fn ready(
     if builds && size_copies() && asks_size(written, constants, threads) {
         SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(written[0] / 4096);
     }
+    stage.next("memory held: new arenas");
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    stage.next("memory held: pages named");
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
     const READ: usize = usize::MAX - 0x6d;
-    let named = |kind: usize, at: u64| list.first_use(usize::MAX - (kind << 26) - (at / PAGE) as usize);
+    let named = |m: &mut Memory, kind: usize, at: u64| {
+        let key = usize::MAX - (kind << 26) - (at / PAGE) as usize;
+        list.first_use(key) && m.claim(list, key)
+    };
     // A title address in two constants (low dword, then bits 32 to 39), or
     // in one in 256-byte units (the builder's alone). A constant that only
     // looks like one names memory nothing reads; one that is not the title's
     // memory is refused.
     let held = |m: &Memory| m.pages.len() as u64;
     let before = held(m);
+    let constants_span = crate::timeline::span("memory held: constants named");
     for (i, &c) in constants.iter().enumerate() {
         if let Some(&high) = constants.get(i + 1)
             && (1..=0x1F).contains(&high)
             && c >= 0x1_0000
         {
             let at = u64::from(c) | u64::from(high) << 32;
-            if named(1, at) {
+            if named(m, 1, at) {
                 m.ready(at, 1);
             }
         }
         if builds && (0x0100_0000..0x2000_0000).contains(&c) {
             let at = u64::from(c) << 8;
-            if named(1, at) {
+            if named(m, 1, at) {
                 m.ready(at, 1);
             }
         }
     }
+    constants_span.end();
     let mut came = [held(m) - before, 0, 0, 0];
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
         // (Several structures to a page.)
         let mut packed = false;
-        if builds
-            && list.first_use(usize::MAX - (3 << 33) - (at >> 8) as usize)
-            && crate::shadow::in_buffer(at, 1).is_none()
-            && m.possible(at / PAGE)
-        {
+        let root_key = usize::MAX - (3 << 33) - (at >> 8) as usize;
+        let root = builds && list.first_use(root_key) && crate::shadow::in_buffer(at, 1).is_none();
+        if root && m.claim(list, root_key) && {
+            let _possible = crate::timeline::span("memory held: whether a page is the title's");
+            m.possible(at / PAGE)
+        } {
             // What it needs, as far as it is known now; the rest when the
             // list is submitted ([`Memory::land`]).
+            let packing = crate::timeline::span("memory held: a packed structure");
             if let Some((len, _)) = m.packed_at(at) {
                 packed = true;
                 for page in at / PAGE..=(at + len - 1) / PAGE {
@@ -1166,14 +1344,18 @@ pub(crate) fn ready(
                 }
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
             }
+            packing.end();
             list.defer_host(move || {
                 if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                     m.land(at);
                 }
             });
+            let _bringing = crate::timeline::span("memory held: every copy brought up, for a root view");
             m.bring_up(list);
         }
-        if builds && written.contains(&at) && list.first_use(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
+        let written_key = usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize;
+        if builds && written.contains(&at) && list.first_use(written_key) {
+            let _built = crate::timeline::span("memory held: a written view's 4 MiB");
             if let Some((start, len)) = crate::shadow::in_buffer(at, 1)
                 && len <= BACK
                 && use_ == (Use::Builds { back: true })
@@ -1181,21 +1363,24 @@ pub(crate) fn ready(
             {
                 m.small(list, start, len);
             }
-            m.opens(at);
-            if !packed && crate::shadow::in_buffer(at, 1).is_none() {
-                #[cfg(feature = "diagnostics")]
-                {
-                    let built = m.dump.built.entry(at).or_insert((frame, frame, 0));
-                    (built.1, built.2) = (frame, built.2 + 1);
+            if m.claim(list, written_key) {
+                m.opens(at);
+                if !packed && crate::shadow::in_buffer(at, 1).is_none() {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let built = m.dump.built.entry(at).or_insert((frame, frame, 0));
+                        (built.1, built.2) = (frame, built.2 + 1);
+                    }
+                    let before = held(m);
+                    m.ready(at, BUILT);
+                    came[1] += held(m).saturating_sub(before);
                 }
-                let before = held(m);
-                m.ready(at, BUILT);
-                came[1] += held(m).saturating_sub(before);
             }
         }
-        if packed || !named(2, at) {
+        if packed || !named(m, 2, at) {
             continue;
         }
+        let _viewed = crate::timeline::span("memory held: a view's pages");
         let before = held(m);
         match crate::shadow::in_buffer(at, 1) {
             Some(_) => {
@@ -1212,6 +1397,7 @@ pub(crate) fn ready(
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
+    stage.next("memory held: the heap's run of views");
     let key = std::ptr::from_ref(heap) as usize;
     let (base, made) = match m.heaps.get(&key) {
         Some(&run) => run,
@@ -1236,10 +1422,13 @@ pub(crate) fn ready(
     // may run after this one's (structures unpacked from zeros, and then
     // written over by the arena's first upload: in frames that stream much in
     // half of them, run light-8).
+    stage.next("memory held: every copy brought up");
     let first_read = list.first_use(READ);
     if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
         m.bring_up(list);
+        HELD[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    stage.next("memory held: the rest");
     if first_read {
         list.keep(&m.faults.0);
         #[cfg(feature = "diagnostics")]

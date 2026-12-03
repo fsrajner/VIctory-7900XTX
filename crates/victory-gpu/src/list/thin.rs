@@ -376,6 +376,10 @@ struct Split {
     left: usize,
     /// The first piece is translated.
     first_done: bool,
+    /// When it was split; per piece (the first too) microseconds from then:
+    /// to its start, replaying state, translating, to its end; and its calls.
+    began: std::time::Instant,
+    times: Vec<[u64; 5]>,
 }
 
 /// Work for the threads that translate: what a recording has to translate,
@@ -402,6 +406,8 @@ struct Piece {
     index: usize,
     before: Vec<(usize, usize)>,
     streams: Vec<Vec<u64>>,
+    /// When the recording was split.
+    split: std::time::Instant,
 }
 
 impl Recording {
@@ -481,6 +487,8 @@ impl Recording {
     /// one list, which one thread took 100 to 170 ms for (and 600 ms as the
     /// world appeared), with the card and the line of submissions waiting
     /// behind it, and the other threads idle.
+    /// What a piece made ready of title memory by address, the later pieces
+    /// leave to it (`crate::memory::piece`).
     /// shortcut: as two lists translated at once, a piece may find what an
     /// earlier piece of the same list will bring up to date already done.
     fn split(self: &Arc<Self>) {
@@ -552,11 +560,29 @@ impl Recording {
                     index,
                     before: inner.all[..from].to_vec(),
                     streams: streams.by_ref().take(take).collect(),
+                    split: std::time::Instant::now(),
                 });
             }
-            inner.split = Some(Split { backs: vec![0; count - 1], left: count, first_done: false });
-            pieces
+            #[cfg(not(test))]
+            if inner.back == 0 {
+                inner.back = back_list(self.kind) as usize;
+            }
+            inner.split = Some(Split {
+                backs: vec![0; count - 1],
+                left: count,
+                first_done: false,
+                began: std::time::Instant::now(),
+                times: vec![[0; 5]; count],
+            });
+            (pieces, inner.back as This)
         };
+        let (pieces, main) = pieces;
+        #[cfg(not(test))]
+        if let Some(host) = super::host_list(main) {
+            crate::memory::piece(host, Arc::as_ptr(self) as usize, 0);
+        }
+        #[cfg(test)]
+        let _ = main;
         SPLITS[0].fetch_add(1, Relaxed);
         SPLITS[1].fetch_add(pieces.len() as u64 + 1, Relaxed);
         {
@@ -573,9 +599,17 @@ impl Recording {
     /// A piece is translated: the first (`None`), or a later one, with its
     /// list of ours and the streams it translated. When it was the last
     /// one, the pieces are joined in order and the recording is done.
-    fn piece_done(&self, piece: Option<(usize, This, Vec<Vec<u64>>)>) {
+    fn piece_done(&self, piece: Option<(usize, This, Vec<Vec<u64>>, [u64; 5])>) {
         let mut inner = held(&self.inner);
-        if let Some((index, back, streams)) = piece {
+        if piece.is_none()
+            && let Some(split) = inner.split.as_mut()
+        {
+            split.times[0][3] = split.began.elapsed().as_micros() as u64;
+        }
+        if let Some((index, back, streams, times)) = piece {
+            if let Some(split) = inner.split.as_mut() {
+                split.times[index] = times;
+            }
             let n = streams.len() as u64;
             inner.kept.extend(streams);
             inner.translated += n;
@@ -593,7 +627,45 @@ impl Recording {
         }
         let Some(split) = inner.split.take() else { return };
         let main = inner.back as This;
+        let calls = self.calls.load(Relaxed);
         drop(inner);
+        #[cfg(feature = "diagnostics")]
+        {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if calls >= 4000 && SAID.fetch_add(1, Relaxed) < 300 {
+                let ms = |us: u64| us as f64 / 1000.0;
+                let pieces: Vec<String> = split
+                    .times
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        if i == 0 {
+                            format!("first: ended {:.1}", ms(t[3]))
+                        } else {
+                            format!(
+                                "{i}: began {:.1}, replayed {:.1}, translated {:.1} ({} calls), ended {:.1}",
+                                ms(t[0]),
+                                ms(t[1]),
+                                ms(t[2]),
+                                t[4],
+                                ms(t[3])
+                            )
+                        }
+                    })
+                    .collect();
+                tracing::info!(
+                    "a list translated in pieces (VICTORY_THIN_SPLIT): {} calls, {:.1} ms of all threads, joined {:.1} ms after the split; ms from the split, {}",
+                    calls,
+                    ms(self.busy_us.load(Relaxed)),
+                    ms(split.began.elapsed().as_micros() as u64),
+                    pieces.join("; ")
+                );
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = calls;
+        #[cfg(not(test))]
+        crate::memory::pieces_done(std::ptr::from_ref(self) as usize);
         for back in split.backs {
             #[cfg(not(test))]
             if !super::join(main, back as This) {
@@ -633,6 +705,11 @@ impl Recording {
 
     /// [`translate`] of a stream, counted; whether it closed the list.
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
+        self.translate_counted(back, stream).1
+    }
+
+    /// [`Self::translate_on`]: its calls, and whether it closed the list.
+    fn translate_counted(&self, back: This, stream: &[u64]) -> (u64, bool) {
         let began = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         LONG_HERE.set((0, 0));
@@ -651,7 +728,7 @@ impl Recording {
         STATS[1].fetch_add(us, Relaxed);
         self.busy_us.fetch_add(us, Relaxed);
         self.calls.fetch_add(calls, Relaxed);
-        closed
+        (calls, closed)
     }
 
     /// A stream is translated (`handed`: one that was handed over).
@@ -720,24 +797,41 @@ impl Drop for Recording {
 
 impl Piece {
     fn run(self) {
-        let Piece { recording, index, before, streams } = self;
+        let Piece { recording, index, before, streams, split } = self;
         let back = back_list(recording.kind);
         let began = std::time::Instant::now();
+        let since = |t: std::time::Instant| t.duration_since(split).as_micros() as u64;
         #[cfg(not(test))]
-        replay(back, &before);
+        {
+            replay(back, &before);
+            if let Some(host) = super::host_list(back) {
+                crate::memory::piece(host, Arc::as_ptr(&recording) as usize, index);
+            }
+        }
         #[cfg(test)]
         let _ = before;
-        SPLITS[2].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        let mut closed = false;
+        let replayed = std::time::Instant::now();
+        SPLITS[2].fetch_add(replayed.duration_since(began).as_micros() as u64, Relaxed);
+        let (mut calls, mut closed) = (0, false);
         for stream in &streams {
-            closed |= recording.translate_on(back, stream);
+            let (n, c) = recording.translate_counted(back, stream);
+            calls += n;
+            closed |= c;
         }
         if !closed {
             // It ends where the next piece begins.
             #[cfg(not(test))]
             super::close(back);
         }
-        recording.piece_done(Some((index, back, streams)));
+        let ended = std::time::Instant::now();
+        let times = [
+            since(began),
+            replayed.duration_since(began).as_micros() as u64,
+            ended.duration_since(replayed).as_micros() as u64,
+            since(ended),
+            calls,
+        ];
+        recording.piece_done(Some((index, back, streams, times)));
     }
 }
 

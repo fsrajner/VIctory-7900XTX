@@ -565,6 +565,7 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    crate::memory::title_memory_moved(at, len);
     // Pages shown at more than one address (theirs and ours): not tracked
     // with userfaultfd (`crate::pagemap`), the guards keep them.
     let mut aliased: Vec<usize> = Vec::new();
@@ -947,6 +948,7 @@ static HOMES_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// len)` (`there`), or is about to take them away or to show them as their
 /// section's file again ([`HOMES`]).
 pub fn title_memory_home(at: usize, len: usize, there: bool) {
+    crate::memory::title_memory_moved(at, len);
     if !there {
         // What is in place there goes first: its heap is on these pages.
         title_memory_freeing(at, len);
