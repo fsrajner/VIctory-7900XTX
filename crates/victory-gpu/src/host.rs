@@ -7187,6 +7187,79 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// Whether the title was told HDR is on (`VICTORY_HDR=1`, as in
+/// `victory_hle`'s display module): a 10-bit swap chain then presents
+/// HDR10 (PQ, BT.2020), a half-float one scRGB.
+pub(crate) fn hdr() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR").is_some_and(|v| v == "1"))
+}
+
+/// The most nits the title was told the display shows (`VICTORY_HDR_NITS`).
+pub(crate) fn hdr_nits() -> f32 {
+    std::env::var("VICTORY_HDR_NITS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0).unwrap_or(1000.0)
+}
+
+/// The colour space a swap chain of `format` presents in with [`hdr`].
+fn hdr_space(format: DXGI_FORMAT) -> Option<DXGI_COLOR_SPACE_TYPE> {
+    if !hdr() {
+        return None;
+    }
+    match format {
+        DXGI_FORMAT_R10G10B10A2_UNORM => Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),
+        DXGI_FORMAT_R16G16B16A16_FLOAT => Some(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709),
+        _ => None,
+    }
+}
+
+/// With [`hdr`]: the swap chain told its colour space and the display's
+/// luminance, for buffers of `format`. Says what it did.
+fn set_hdr_space(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
+    if !hdr() {
+        return;
+    }
+    let Some(space) = hdr_space(format) else {
+        tracing::warn!(format = format.0, "VICTORY_HDR=1, but the title presents in an SDR format: presented as SDR");
+        return;
+    };
+    // SAFETY: our live swap chain; plain queries and settings.
+    unsafe {
+        let support = swap_chain.CheckColorSpaceSupport(space).unwrap_or(0);
+        if support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 == 0 {
+            tracing::warn!(
+                space = space.0,
+                support,
+                "HDR: the swap chain cannot present this colour space (gamescope --hdr-enabled, or the Wayland driver with HDR, \
+                 is needed under Proton): presented as SDR"
+            );
+            return;
+        }
+        if let Err(e) = swap_chain.SetColorSpace1(space) {
+            tracing::warn!(error = %e, space = space.0, "HDR: colour space not set");
+            return;
+        }
+        let nits = hdr_nits();
+        if let Ok(four) = windows::core::Interface::cast::<IDXGISwapChain4>(swap_chain) {
+            // BT.2020 primaries and D65, in units of 0.00002; luminance in
+            // nits (most) and 0.0001 nits (least).
+            let meta = DXGI_HDR_METADATA_HDR10 {
+                RedPrimary: [35400, 14600],
+                GreenPrimary: [8500, 39850],
+                BluePrimary: [6550, 2300],
+                WhitePoint: [15635, 16450],
+                MaxMasteringLuminance: nits as u32,
+                MinMasteringLuminance: 1,
+                MaxContentLightLevel: nits as u16,
+                MaxFrameAverageLightLevel: nits as u16,
+            };
+            // SAFETY: the bytes of a plain C struct, alive for the call.
+            let bytes = std::slice::from_raw_parts((&raw const meta).cast::<u8>(), size_of::<DXGI_HDR_METADATA_HDR10>());
+            let _ = four.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes));
+        }
+        tracing::info!(space = space.0, format = format.0, nits, "HDR: the swap chain presents in HDR (VICTORY_HDR=1)");
+    }
+}
+
 const BUFFERS: u32 = 2;
 // Pacing comes from the present's place in the stream; at 1 the compositor's throttling of a hidden window blocks the sender.
 const DIRECT_SYNC_INTERVAL: u32 = 0;
@@ -7816,6 +7889,7 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (back_width, back_height, format);
+                    set_hdr_space(&p.swap_chain, format);
                     tracing::info!(
                         width = back_width,
                         height = back_height,
@@ -8721,6 +8795,7 @@ impl Host {
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
+            set_hdr_space(&swap_chain, format);
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,

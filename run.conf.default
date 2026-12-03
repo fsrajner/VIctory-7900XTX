@@ -68,6 +68,15 @@ VICTORY_FULLSCREEN_RES=
 # With VICTORY_FULLSCREEN=1, black bars on non-16:9 screens.
 VICTORY_PILLARBOX=
 
+# HDR10 output: the game is told the display is HDR and renders PQ/BT.2020.
+# Decided at start; needs an HDR display shown through gamescope --hdr-enabled
+# (xmem.sh hdr). Peak brightness told to the game: VICTORY_HDR_NITS (1000).
+VICTORY_HDR=
+
+# Peak brightness of the display in nits, for the game's HDR tone mapping.
+# choices: 400|600|800|1000|1500|2000
+VICTORY_HDR_NITS=1000
+
 # Ray tracing (0: off).
 VICTORY_BVH_BUILDER=1
 
