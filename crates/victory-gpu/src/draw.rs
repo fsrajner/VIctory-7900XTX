@@ -4453,6 +4453,9 @@ fn tables_in_place() -> bool {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            // (`VICTORY_VIEW_BATCH=1`: the copies of views made before go in
+            // one call, when the table is done.)
+            let mut batch = crate::descriptor::host::view_batch().then(crate::descriptor::host::CopyBatch::new);
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -4464,7 +4467,7 @@ fn tables_in_place() -> bool {
                 let listing = crate::timeline::span("tables: a view this list made before");
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(recording, words, index, batch.as_mut())
                 {
                     listing.end();
                     let kind = group
