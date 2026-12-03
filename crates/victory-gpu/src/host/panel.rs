@@ -161,15 +161,26 @@ fn f32_to_f16(v: f32) -> u16 {
     h_exp | h_mant
 }
 
+/// An sRGB channel as a 10-bit PQ (SMPTE ST 2084) code, its white at 203
+/// nits.
+fn pq10(c: u8) -> u32 {
+    let s = f64::from(c) / 255.0;
+    let linear = if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) };
+    let y = (linear * 203.0 / 10000.0).powf(0.159_301_757_812_5);
+    let pq = ((0.835_937_5 + 18.851_562_5 * y) / (1.0 + 18.687_5 * y)).powf(78.843_75);
+    (pq * 1023.0).round().clamp(0.0, 1023.0) as u32
+}
+
 /// Encodes an RGB colour into `dst` (length == `bpp(format)`).
 fn encode(format: DXGI_FORMAT, [r, g, b]: [u8; 3], dst: &mut [u8]) {
     match format {
         DXGI_FORMAT_R8G8B8A8_UNORM => dst[..4].copy_from_slice(&[r, g, b, 0xFF]),
         DXGI_FORMAT_B8G8R8A8_UNORM => dst[..4].copy_from_slice(&[b, g, r, 0xFF]),
         DXGI_FORMAT_R10G10B10A2_UNORM => {
-            let r10 = (u32::from(r) * 1023 / 255) & 0x3FF;
-            let g10 = (u32::from(g) * 1023 / 255) & 0x3FF;
-            let b10 = (u32::from(b) * 1023 / 255) & 0x3FF;
+            // (HDR10, `VICTORY_HDR=1`: the sRGB colour at the SDR white of
+            // 203 nits, PQ-encoded.)
+            let ten = |c: u8| if crate::host::hdr() { pq10(c) } else { (u32::from(c) * 1023 / 255) & 0x3FF };
+            let (r10, g10, b10) = (ten(r), ten(g), ten(b));
             let word = r10 | (g10 << 10) | (b10 << 20) | (0x3 << 30);
             dst[..4].copy_from_slice(&word.to_le_bytes());
         }

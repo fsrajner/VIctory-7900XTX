@@ -9890,6 +9890,84 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// Whether the title was told HDR is on (`VICTORY_HDR=1`, as in
+/// `victory_hle`'s display module): a 10-bit swap chain then presents
+/// HDR10 (PQ, BT.2020), a half-float one scRGB.
+pub(crate) fn hdr() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR").is_some_and(|v| v == "1"))
+}
+
+/// The most nits the title was told the display shows (`VICTORY_HDR_NITS`).
+pub(crate) fn hdr_nits() -> f32 {
+    std::env::var("VICTORY_HDR_NITS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0).unwrap_or(1000.0)
+}
+
+/// The colour space a swap chain of `format` presents in with [`hdr`].
+fn hdr_space(format: DXGI_FORMAT) -> Option<DXGI_COLOR_SPACE_TYPE> {
+    if !hdr() {
+        return None;
+    }
+    match format {
+        DXGI_FORMAT_R10G10B10A2_UNORM => Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),
+        DXGI_FORMAT_R16G16B16A16_FLOAT => Some(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709),
+        _ => None,
+    }
+}
+
+/// Whether presents of `format` are HDR10 (PQ) ([`hdr`]).
+pub(crate) fn hdr_pq(format: DXGI_FORMAT) -> bool {
+    hdr_space(format) == Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+}
+
+/// With [`hdr`]: the swap chain told its colour space and the display's
+/// luminance, for buffers of `format`. Says what it did.
+fn set_hdr_space(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
+    if !hdr() {
+        return;
+    }
+    let Some(space) = hdr_space(format) else {
+        tracing::warn!(format = format.0, "VICTORY_HDR=1, but the title presents in an SDR format: presented as SDR");
+        return;
+    };
+    // SAFETY: our live swap chain; plain queries and settings.
+    unsafe {
+        let support = swap_chain.CheckColorSpaceSupport(space).unwrap_or(0);
+        if support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 == 0 {
+            tracing::warn!(
+                space = space.0,
+                support,
+                "HDR: the swap chain cannot present this colour space (gamescope --hdr-enabled, or the Wayland driver with HDR, \
+                 is needed under Proton): presented as SDR"
+            );
+            return;
+        }
+        if let Err(e) = swap_chain.SetColorSpace1(space) {
+            tracing::warn!(error = %e, space = space.0, "HDR: colour space not set");
+            return;
+        }
+        let nits = hdr_nits();
+        if let Ok(four) = windows::core::Interface::cast::<IDXGISwapChain4>(swap_chain) {
+            // BT.2020 primaries and D65, in units of 0.00002; luminance in
+            // nits (most) and 0.0001 nits (least).
+            let meta = DXGI_HDR_METADATA_HDR10 {
+                RedPrimary: [35400, 14600],
+                GreenPrimary: [8500, 39850],
+                BluePrimary: [6550, 2300],
+                WhitePoint: [15635, 16450],
+                MaxMasteringLuminance: nits as u32,
+                MinMasteringLuminance: 1,
+                MaxContentLightLevel: nits as u16,
+                MaxFrameAverageLightLevel: nits as u16,
+            };
+            // SAFETY: the bytes of a plain C struct, alive for the call.
+            let bytes = std::slice::from_raw_parts((&raw const meta).cast::<u8>(), size_of::<DXGI_HDR_METADATA_HDR10>());
+            let _ = four.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes));
+        }
+        tracing::info!(space = space.0, format = format.0, nits, "HDR: the swap chain presents in HDR (VICTORY_HDR=1)");
+    }
+}
+
 /// The swap chain's buffers: 2, and 3 with frame generation, whose swap chain
 /// holds one back while it paces a generated frame before it.
 fn buffers() -> u32 {
@@ -10004,6 +10082,73 @@ struct Meter {
     logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+    /// [`SlowFrames`]: the last frame's counters.
+    slow: SlowFrames,
+}
+
+/// A line for each frame that came long after the one before it
+/// (`VICTORY_SLOW_FRAME_MS`, 60; 0: none), with what happened between the
+/// two: draws, textures uploaded, host copies made, pipelines still being
+/// made. For the stalls the seconds' lines average away (a credits text, a
+/// camera cut).
+struct SlowFrames {
+    at: std::time::Instant,
+    /// Draws, textures picked by index uploaded and their bytes, host
+    /// copies of textures made, host copies grown, at the last frame.
+    counters: [u64; 5],
+    frame: u64,
+}
+
+impl SlowFrames {
+    fn counters() -> [u64; 5] {
+        use std::sync::atomic::Ordering::Relaxed;
+        [
+            crate::draw::drawn(),
+            crate::draw::HEAP_TEXTURES.load(Relaxed),
+            crate::draw::HEAP_TEXTURE_BYTES.load(Relaxed),
+            crate::resource::KINDS[6].load(Relaxed),
+            crate::resource::HELD[2].load(Relaxed),
+        ]
+    }
+
+    fn new() -> Self {
+        SlowFrames { at: std::time::Instant::now(), counters: Self::counters(), frame: 0 }
+    }
+
+    fn threshold_ms() -> u64 {
+        static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *MS.get_or_init(|| std::env::var("VICTORY_SLOW_FRAME_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(60))
+    }
+
+    /// A frame was presented now.
+    fn frame(&mut self) {
+        let limit = Self::threshold_ms();
+        self.frame += 1;
+        if limit == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let gap = now.saturating_duration_since(std::mem::replace(&mut self.at, now));
+        let counters = Self::counters();
+        let before = std::mem::replace(&mut self.counters, counters);
+        // (A gap of a quarter second or more is a load or a pause, not a frame.)
+        let ms = gap.as_secs_f64() * 1e3;
+        if ms < limit as f64 || ms >= 1000.0 || self.frame < 30 {
+            return;
+        }
+        let d = |i: usize| counters[i].saturating_sub(before[i]);
+        tracing::info!(
+            frame = self.frame,
+            ms = format_args!("{ms:.1}"),
+            draws = d(0),
+            textures_uploaded = d(1),
+            texture_mb = format_args!("{:.1}", d(2) as f64 / 1048576.0),
+            host_copies_made = d(3),
+            copies_grown = d(4),
+            pipelines_being_made = crate::pipeline::making(),
+            "a slow frame (VICTORY_SLOW_FRAME_MS): what happened since the one before"
+        );
+    }
 }
 
 impl Meter {
@@ -10018,6 +10163,7 @@ impl Meter {
             drawn: crate::draw::drawn(),
             logged: now,
             caption: None,
+            slow: SlowFrames::new(),
         }
     }
 
@@ -10042,6 +10188,7 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        self.slow.frame();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -10469,6 +10616,7 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
+                    set_hdr_space(&p.swap_chain, format);
                     tracing::info!(
                         width,
                         height,
@@ -10847,6 +10995,7 @@ impl Host {
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
+            set_hdr_space(&swap_chain, format);
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,

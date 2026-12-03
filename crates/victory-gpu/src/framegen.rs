@@ -539,7 +539,8 @@ pub(crate) fn before_present(
     let _ = s.swap;
     if let Some(p) = &pending {
         // (`FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT`: bit 0.)
-        let flags = (p.frame.flags & SHARED_FLAGS) | u32::from(asynchronous() && !direct);
+        // (`FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE`, bit 5: HDR10 presents, `VICTORY_HDR=1`.)
+        let flags = (p.frame.flags & SHARED_FLAGS) | u32::from(asynchronous() && !direct) | (u32::from(crate::host::hdr_pq(format)) << 5);
         let key = [size.0, size.1, p.frame.max_render[0], p.frame.max_render[1], surface(format), flags];
         if s.context.as_ref().is_none_or(|c| c.1 != key) {
             // shortcut: a context made for other sizes is left as it is
@@ -723,8 +724,10 @@ pub(crate) fn generate_direct(
         output: [texture(generated, USAGE_UAV), Resource::NONE, Resource::NONE, Resource::NONE],
         count: 1,
         reset,
-        transfer: 0,
-        luminance: [0.0, 0.0],
+        // (The back buffer's transfer function: 0 sRGB, 1 PQ; the display's
+        // luminance with PQ.)
+        transfer: u32::from(crate::host::hdr_pq(format)),
+        luminance: if crate::host::hdr_pq(format) { [0.0, crate::host::hdr_nits()] } else { [0.0, 0.0] },
         rect: [0, 0, size.0 as i32, size.1 as i32],
         frame,
     };

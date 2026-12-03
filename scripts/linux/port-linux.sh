@@ -57,17 +57,27 @@ esac
 #   VICTORY_GAMESCOPE_ARGS="..."       további gamescope-kapcsolók, pl. "--adaptive-sync" vagy "-W 2560 -H 1440"
 #   VICTORY_GAMESCOPE_HDR=itm          HDR-kijelzőn: a gamescope az SDR-képből becsült HDR-t ad (inverz
 #                                      tónusleképezés). Valódi HDR nincs: a játéknak SDR-kimenetet jelentünk.
+# Valódi HDR10 (2026-12-03): VICTORY_HDR=1 VICTORY_GAMESCOPE=1 ./port-linux.sh fsr4k. A játéknak HDR-t jelentünk
+#   (csak induláskor dől el), a gamescope --hdr-enabled-del fut, a swap chain PQ/BT.2020. A kijelző csúcsfényereje
+#   a játéknak: VICTORY_HDR_NITS (alap 1000), egész képre VICTORY_HDR_FULL_NITS (alap ugyanaz), legkisebb
+#   VICTORY_HDR_MIN_NITS (alap 0). A naplóban: "HDR mode: enabled", "HDR: the swap chain presents in HDR".
 if [[ ${VICTORY_GAMESCOPE:-0} == 1 && -z ${VICTORY_IN_GAMESCOPE:-} ]]; then
     command -v gamescope >/dev/null || { echo "VICTORY_GAMESCOPE=1, de nincs gamescope a PATH-on" >&2; exit 1; }
     gs_size=${VICTORY_GAMESCOPE_SIZE:-3840x2160}
     gs=(gamescope -f -w "${gs_size%x*}" -h "${gs_size#*x}")
-    [[ ${VICTORY_GAMESCOPE_HDR:-0} == itm ]] && gs+=(--hdr-enabled --hdr-itm-enabled)
+    [[ ${VICTORY_GAMESCOPE_HDR:-0} == itm && ${VICTORY_HDR:-0} != 1 ]] && gs+=(--hdr-enabled --hdr-itm-enabled)
+    [[ ${VICTORY_HDR:-0} == 1 ]] && gs+=(--hdr-enabled)
     read -r -a gs_extra <<<"${VICTORY_GAMESCOPE_ARGS:-}"
     export VICTORY_IN_GAMESCOPE=1 VICTORY_FULLSCREEN="${VICTORY_FULLSCREEN-1}"
     exec "${gs[@]}" "${gs_extra[@]}" -- "$HERE/$(basename "${BASH_SOURCE[0]}")" "$preset"
 fi
 
 export WINEPREFIX="$WINEPREFIX_DIR" GAMEID=0 PROTONFIXES_DISABLE=1
+# HDR10 (VICTORY_HDR=1): a Proton/DXVK-dxgi HDR-kimenete és a gamescope WSI-rétegének HDR-je.
+if [[ ${VICTORY_HDR:-0} == 1 ]]; then
+    export DXVK_HDR=1 PROTON_ENABLE_HDR=1 ENABLE_HDR_WSI=1
+    [[ -z ${VICTORY_IN_GAMESCOPE:-} ]] && echo "VICTORY_HDR=1 gamescope nélkül: csak HDR-képes Wayland-meghajtóval megy (VICTORY_GAMESCOPE=1 ajánlott)" >&2
+fi
 export PROTONPATH="${PROTONPATH:-$PROTONPATH_RUN}"
 # FSR 4: a Proton amdxc64.dll shimje ezzel tölti be az AMD driver-providert (4.1.1) a prefixből.
 export FSR4_UPGRADE="${FSR4_UPGRADE:-1}"

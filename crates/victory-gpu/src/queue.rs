@@ -693,6 +693,25 @@ fn planes_seen(planes: u32, parameters: *const Plane) -> bool {
     on
 }
 
+/// Says the colour space the title gives its first plane, once, and again
+/// when it changes (for `VICTORY_HDR`: what the title renders in).
+#[cfg(windows)]
+fn plane_space_seen(planes: u32, parameters: *const Plane) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    if planes == 0 || parameters.is_null() {
+        return;
+    }
+    let mut word = [0u8; 4];
+    let at = parameters.cast::<u8>().wrapping_add(std::mem::offset_of!(RetailPlane, color_space));
+    if !crate::host::read_into(at, &mut word) {
+        return;
+    }
+    let space = u32::from_le_bytes(word);
+    if LAST.swap(u64::from(space), Ordering::Relaxed) != u64::from(space) {
+        tracing::info!(space, hdr = crate::host::hdr(), "the title's present plane colour space (VICTORY_HDR)");
+    }
+}
+
 #[cfg(windows)]
 fn overlay_resource(parameters: *const Plane) -> Option<This> {
     // Read only the second prefix at the 72-byte retail PresentX stride. A
@@ -967,6 +986,8 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    plane_space_seen(planes, plane_parameters);
     // (For `VICTORY_JOIN_PARTS_DRAWS`: how many draws this frame ran.)
     #[cfg(windows)]
     crate::host::frame_drew(crate::draw::drawn());
