@@ -1652,6 +1652,9 @@ fn staged_from(resource: This) -> u32 {
         .map_or(u32::MAX, |s| s.first)
 }
 
+/// [`unchanged`] asked of a host copy without the view's first level, since the start.
+pub(crate) static UNCHANGED_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether the levels from `first` on of `resource`'s host copy were filled
 /// from the bytes title memory holds now: an upload would bring nothing new.
 /// (Of 787 repeated uploads of a frame that streams 398 were equal in every
@@ -1675,6 +1678,14 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         return false;
     };
     let layout = &layout.planes[0].layout;
+    // A copy without the first level the view shows (made for a view of
+    // smaller levels) is not that texture: its smaller levels' bytes being
+    // the same says nothing of the larger ones the view needs. (Skipped, the
+    // slot showed the small levels stretched: skin "of soap", 2026-12-03.)
+    if copy.base > crate::resource::base_level(&desc, first) {
+        UNCHANGED_SHORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
     if from > crate::resource::read_from(layout, first).max(copy.base) {
         return false;
     }

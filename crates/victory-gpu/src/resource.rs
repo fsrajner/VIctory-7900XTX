@@ -1335,7 +1335,7 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
 /// host can have as a texture's level 0 ([`read_from`], [`over_cap`];
 /// block-compressed formats in whole blocks).
 #[cfg(windows)]
-fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
+pub(crate) fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     const TEXTURE_2D: u32 = 3;
     let first = first.max(over_cap(desc));
     if first == 0
@@ -1426,6 +1426,17 @@ fn stored_levels(r: &Resource, first: u32) -> Option<(u32, std::sync::Arc<Vec<u8
 #[cfg(windows)]
 pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Host copies of textures the host wrote that a view asked for more levels
+/// of, kept as they were ([`want_level`]), since the start.
+#[cfg(windows)]
+pub(crate) static GROW_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+fn grow_host_written() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GROW_HOST_WRITTEN").is_some_and(|v| v == "1"))
+}
+
 /// A view of the placed texture `this` that starts at level `first` is made
 /// or brought up to date: a host copy without that level is replaced by one
 /// with it (made and filled at the next use; the slots that show the old
@@ -1449,6 +1460,14 @@ pub(crate) fn want_level(this: This, first: u32) {
         return;
     };
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
+        return;
+    }
+    // A texture the host wrote by a copy or resolve: its host copy holds
+    // texels title memory never had, so one made again from that memory
+    // would show other bytes (`VICTORY_GROW_HOST_WRITTEN=1`: made again, as
+    // before). It keeps the levels it has.
+    if crate::texture::host_wrote(this as usize) && !grow_host_written() {
+        GROW_KEPT.fetch_add(1, Relaxed);
         return;
     }
     r.host.wanted.store(first, Relaxed);

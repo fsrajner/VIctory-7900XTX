@@ -166,6 +166,11 @@ export VICTORY_WAIT_RESIDENT="${VICTORY_WAIT_RESIDENT-0}"
 # 40 ms felett, legrosszabb 5% 68,7 ms -> mindhárom 35 ms, 10,5%, 58,0 ms. Kikapcsolás: =0.
 export VICTORY_LIST_VIEWS_FRAME="${VICTORY_LIST_VIEWS_FRAME-1}" VICTORY_VIEW_BATCH="${VICTORY_VIEW_BATCH-1}"
 export VICTORY_DIRECT_DYNAMIC="${VICTORY_DIRECT_DYNAMIC-1}"
+# 2026-12-03: "szappanbőr" javítása. A textúra feltöltése nem marad ki akkor sem, ha a kártyán lévő másolat
+# "ugyanazokat a byte-okat tartalmazza" (VICTORY_TEXTURE_SAME): ez a jelzés néha téves volt, és a karakterek bőre a kis
+# felbontású (vagy idegen) tartalommal maradt. Fotós teszt (meresek/2026-12-03-szappan-fotok): alap két futásban
+# szappanos kéz, TEXTURE_SAME=0-val részletes; abn 2 kör: 35 -> 34 ms, 18% -> 11% 40 ms felett. Vissza: =1.
+export VICTORY_TEXTURE_SAME="${VICTORY_TEXTURE_SAME-0}"
 # 2026-11-29 (MJ26-fork, a VIctory-NVIDIA 1788f11 nyomán): a BVH-építő tömörített méreteinek kis másolatai a
 # lista lefutása után (beküldéskor egy régebbi struktúra méretét olvasták, és a tömörítés túlírt). Csak a
 # BVH-építővel (rt preset). ab2 3 pár: 48 -> 46 ms/frame. Kikapcsolás: =0.
