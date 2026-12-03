@@ -4948,6 +4948,7 @@ impl State {
         stage.next("indirect: clamped");
         // One record without a count: clamped in a batch (`batches`).
         let batch = if !alone && one {
+            let _batching = crate::timeline::span("indirect: batched clamp (refresh and pass)");
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -5009,10 +5010,13 @@ impl State {
                     }
                     _ => (stride, max),
                 };
+                let refreshing = crate::timeline::span("indirect: arguments refreshed");
                 args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
                 if let Some((s, at)) = &counter {
                     s.refresh(list, *at, 4);
                 }
+                drop(refreshing);
+                let _clamping = crate::timeline::span("indirect: the clamp's own pass");
                 // Bounded first: the clamp binds a compute pipeline of its
                 // own and copies clamped active records into a scratch
                 // buffer at offset 0.
@@ -5071,6 +5075,7 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         #[cfg(feature = "diagnostics")]
         let stamp = if kind == DISPATCH { crate::host::rtstamps::before(&list.list) } else { self.draw_stamp(list) };
+        let mut calling = crate::timeline::span("indirect: the host's ExecuteIndirect");
         unsafe {
             list.list.ExecuteIndirect(
                 &signature,
@@ -5081,6 +5086,7 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        calling.next("indirect: after the host's call");
         if kind == MESH {
             self.mesh_scissor(list, false);
         }

@@ -197,7 +197,7 @@ thread_local! {
     static LEDGER: std::cell::RefCell<Ledger> = std::cell::RefCell::new(Ledger::default());
 }
 
-/// From here on this thread's spans are added up ([`ledger_take`]), whether
+/// From here on this thread's spans are added up ([`ledger_take_ns`]), whether
 /// a timeline is written or not (`crate::list::thin`: what its long calls
 /// spent their time in).
 pub(crate) fn ledger_start() {
@@ -209,13 +209,15 @@ pub(crate) fn ledger_start() {
     });
 }
 
-/// What this thread's spans took since [`ledger_start`] (microseconds per
-/// name, and of the outermost), and the adding up stops.
-pub(crate) fn ledger_take(into: &mut Vec<(&'static str, u64)>) -> u64 {
+/// What this thread's spans took since [`ledger_start`] (nanoseconds per
+/// name, and of the outermost; calls of a few microseconds have spans
+/// shorter than one), and the adding up stops.
+pub(crate) fn ledger_take_ns(into: &mut Vec<(&'static str, u64)>) -> u64 {
     LEDGER_ON.set(false);
+    let ns = |t: u64| (u128::from(t) * 1_000_000_000 / u128::from(frequency())) as u64;
     LEDGER.with_borrow_mut(|l| {
-        into.extend(l.by.drain(..).map(|(n, t)| (n, micros(t))));
-        micros(std::mem::take(&mut l.outer))
+        into.extend(l.by.drain(..).map(|(n, t)| (n, ns(t))));
+        ns(std::mem::take(&mut l.outer))
     })
 }
 

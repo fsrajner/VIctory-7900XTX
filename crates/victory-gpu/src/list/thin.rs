@@ -750,7 +750,38 @@ fn op_timed(op: u64, took: std::time::Duration) {
     let ns = took.as_nanos() as u64;
     // What a long call spent its time in ([`LONG`]).
     let mut spans = Vec::new();
-    let outer = crate::timeline::ledger_take(&mut spans);
+    let outer_ns = crate::timeline::ledger_take_ns(&mut spans);
+    let outer = outer_ns / 1000;
+    // Every call, by kind and span ([`ALL`], a thread's share added in now
+    // and then).
+    ALL_HERE.with_borrow_mut(|here| {
+        let e = here.ops.entry(op).or_default();
+        e.0 += ns;
+        e.1 += outer_ns.min(ns);
+        e.2 += 1;
+        for &(name, t) in &spans {
+            let s = here.by.entry((op, name)).or_default();
+            s.0 += t;
+            s.1 += 1;
+        }
+        here.calls += 1;
+        if here.calls >= 512 {
+            let mut all = held(&ALL);
+            for (op, (t, inside, n)) in std::mem::take(&mut here.ops) {
+                let e = all.ops.entry(op).or_default();
+                e.0 += t;
+                e.1 += inside;
+                e.2 += n;
+            }
+            for (key, (t, n)) in std::mem::take(&mut here.by) {
+                let e = all.by.entry(key).or_default();
+                e.0 += t;
+                e.1 += n;
+            }
+            here.calls = 0;
+        }
+    });
+    let spans: Vec<(&'static str, u64)> = spans.into_iter().map(|(n, t)| (n, t / 1000)).collect();
     if ns >= LONG_NS {
         let us = ns / 1000;
         LONG_HERE.set((LONG_HERE.get().0 + us, LONG_HERE.get().1 + 1));
@@ -812,6 +843,30 @@ static LONG: Mutex<Long> = Mutex::new(Long {
     by: std::collections::BTreeMap::new(),
 });
 
+/// Diagnostics (`VICTORY_THIN_OP_TIMES=1`), since the last line: every call
+/// our threads translated, per kind (nanoseconds, of them inside spans of
+/// ours, calls), and per kind and span (nanoseconds, calls it was in).
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct All {
+    calls: u64,
+    ops: std::collections::BTreeMap<u64, (u64, u64, u64)>,
+    by: std::collections::BTreeMap<(u64, &'static str), (u64, u64)>,
+}
+
+#[cfg(feature = "diagnostics")]
+static ALL: Mutex<All> = Mutex::new(All {
+    calls: 0,
+    ops: std::collections::BTreeMap::new(),
+    by: std::collections::BTreeMap::new(),
+});
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// This thread's share of [`ALL`] not yet added in.
+    static ALL_HERE: std::cell::RefCell<All> = std::cell::RefCell::new(All::default());
+}
+
 #[cfg(feature = "diagnostics")]
 thread_local! {
     /// The long calls of the stream being translated here: microseconds, calls.
@@ -847,6 +902,29 @@ fn op_line(frames: f64) {
             ops.join(", "),
             by.join("; ")
         );
+    }
+    {
+        let all = std::mem::take(&mut *held(&ALL));
+        let mut ops: Vec<(u64, (u64, u64, u64))> = all.ops.into_iter().collect();
+        ops.sort_by_key(|&(_, (t, ..))| std::cmp::Reverse(t));
+        for &(op, (t, inside, n)) in ops.iter().take(4) {
+            let mut by: Vec<(&str, (u64, u64))> = all.by.iter().filter(|((o, _), _)| *o == op).map(|(&(_, name), &v)| (name, v)).collect();
+            by.sort_by_key(|&(_, (t, _))| std::cmp::Reverse(t));
+            let by: Vec<String> = by
+                .iter()
+                .take(16)
+                .map(|&(name, (t, k))| format!("{name} {:.2} ms in {:.0} ({:.1} us each)", t as f64 / 1e6 / frames, k as f64 / frames, t as f64 / 1e3 / k.max(1) as f64))
+                .collect();
+            tracing::info!(
+                "every {} call our threads translated, per frame (VICTORY_THIN_OP_TIMES): {:.2} ms in {:.0} ({:.1} us each), {:.2} ms of it outside spans of ours; by span: {}",
+                OP_NAMES.get(op as usize).copied().unwrap_or("?"),
+                t as f64 / 1e6 / frames,
+                n as f64 / frames,
+                t as f64 / 1e3 / n.max(1) as f64,
+                t.saturating_sub(inside) as f64 / 1e6 / frames,
+                by.join("; ")
+            );
+        }
     }
     let mut all: Vec<(usize, [u64; 4])> =
         OP_TIMES.iter().enumerate().map(|(i, t)| (i, [0, 1, 2, 3].map(|k| t[k].swap(0, Relaxed)))).filter(|(_, t)| t[0] > 0).collect();
