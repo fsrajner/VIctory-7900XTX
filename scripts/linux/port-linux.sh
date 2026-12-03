@@ -18,7 +18,7 @@
 #   fidelityfx/amd_fidelityfx_framegeneration_dx12.dll (AMD FidelityFX SDK v2.4.0, lásd fidelityfx/SOURCE.txt). A játék
 #   FSR-bemeneteiből (mélység, mozgásvektorok) minden két képkocka közé egy generált kerül; ~30 fps alapnál az AMD
 #   60+ fps alapot ajánl, ezért több lehet a hiba a képen és +1 képkocka a késleltetés. Az UI is mozdulhat vele.
-#   VICTORY_FRAMEGEN_DIRECT=1: ugyanez az AMD proxy swap chain-je NÉLKÜL (lobomfz-féle). A proxy saját sora miatt a
+#   VICTORY_FRAMEGEN_DIRECT (2026-12-03 óta ALAPBÓL BE, kikapcsolás: =0): ugyanez az AMD proxy swap chain-je NÉLKÜL (lobomfz-féle). A proxy saját sora miatt a
 #   vkd3d-proton RADV-n darabolta a mi sorunkat (alap 34 -> 42 ms); így a generált képkocka a present listájában készül
 #   és azonnal megjelenik, a valódi fél képkockával később. VKD3D_SWAPCHAIN_LATENCY_FRAMES=6 (két present/frame).
 # lsfg-vk frame generation (Lossless Scaling, Vulkan-réteg; kell a Lossless.dll): VICTORY_LSFG=2 ./port-linux.sh.
@@ -150,6 +150,12 @@ export VICTORY_WINDOWS_BAR_MB="${VICTORY_WINDOWS_BAR_MB-2048}" VICTORY_THIN_THRE
 # kameraváltáskor csúcsosan). abn 1-1 futás, 120 s az első A-nyomás után: 4 szál + várakozás 37 ms/frame, 16% ablak
 # 40 ms felett -> 4 szál, nincs várakozás 34 ms, 11% -> 8 szál, nincs várakozás 34 ms, 5%. Vissza: =4 / =1.
 export VICTORY_WAIT_RESIDENT="${VICTORY_WAIT_RESIDENT-0}"
+# 2026-12-03 (VIctory-Darner #311 nyomán): a listák nézetei frame-enként megtartva (VICTORY_LIST_VIEWS_FRAME),
+# egy tábla descriptor-másolásai egy hívásban (VICTORY_VIEW_BATCH), a lista saját dinamikus slotjaiba közvetlenül
+# (VICTORY_DIRECT_DYNAMIC). abn 2 kör, A után 120 s (meresek/2026-12-03-darner311-direkt-fg): alap 35 ms, 16,2%
+# 40 ms felett, legrosszabb 5% 68,7 ms -> mindhárom 35 ms, 10,5%, 58,0 ms. Kikapcsolás: =0.
+export VICTORY_LIST_VIEWS_FRAME="${VICTORY_LIST_VIEWS_FRAME-1}" VICTORY_VIEW_BATCH="${VICTORY_VIEW_BATCH-1}"
+export VICTORY_DIRECT_DYNAMIC="${VICTORY_DIRECT_DYNAMIC-1}"
 # 2026-11-29 (MJ26-fork, a VIctory-NVIDIA 1788f11 nyomán): a BVH-építő tömörített méreteinek kis másolatai a
 # lista lefutása után (beküldéskor egy régebbi struktúra méretét olvasták, és a tömörítés túlírt). Csak a
 # BVH-építővel (rt preset). ab2 3 pár: 48 -> 46 ms/frame. Kikapcsolás: =0.
@@ -201,7 +207,13 @@ EOF
 else
     export DISABLE_LSFGVK=1
 fi
-if [[ ${VICTORY_FRAMEGEN_DIRECT:-0} == 1 ]]; then
+# 2026-12-03: a direkt frame generation alapból be (a valódi frame 35 -> 36 ms); kikapcsolás: VICTORY_FRAMEGEN_DIRECT=0.
+# (Az lsfg-vk vagy a proxy FG (VICTORY_FRAMEGEN=1) mellett nem.)
+if [[ ${VICTORY_LSFG:-0} =~ ^[2-9]$ || ${VICTORY_FRAMEGEN:-0} == 1 ]]; then
+    export VICTORY_FRAMEGEN_DIRECT=0
+fi
+export VICTORY_FRAMEGEN_DIRECT="${VICTORY_FRAMEGEN_DIRECT:-1}"
+if [[ $VICTORY_FRAMEGEN_DIRECT == 1 ]]; then
     export VKD3D_SWAPCHAIN_LATENCY_FRAMES="${VKD3D_SWAPCHAIN_LATENCY_FRAMES:-6}"
 fi
 drv_src="$HERE/fidelityfx/amdxcffx64.dll" drv_dst="$WINEPREFIX_DIR/drive_c/windows/system32/amdxcffx64.dll"

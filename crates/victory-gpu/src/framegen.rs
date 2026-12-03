@@ -739,5 +739,8 @@ pub(crate) fn generate_direct(
     true
 }
 
+/// Generated frames presented ([`direct`]), since the start.
+pub(crate) static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Frames generated without the library's swap chain, since the start.
 pub(crate) static GENERATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

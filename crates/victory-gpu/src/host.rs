@@ -9928,7 +9928,14 @@ impl Presenter {
         let _showing = crate::timeline::span("the host's Present: a generated frame");
         // SAFETY: our own live swap chain, under the presenter's lock.
         let status = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
-        status == windows::Win32::Foundation::S_OK
+        let ok = status == windows::Win32::Foundation::S_OK;
+        if ok {
+            crate::framegen::SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(status = status.0, "frame generation (direct): the generated frame's present failed"));
+        }
+        ok
     }
 
     fn show(&mut self) -> bool {

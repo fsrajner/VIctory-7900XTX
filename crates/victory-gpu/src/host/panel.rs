@@ -456,6 +456,8 @@ impl Counters {
 /// Snapshot of data rendered onto the HUD canvas.
 struct Snapshot {
     fps: f64,
+    /// Generated frames shown a second (`crate::framegen::direct`), 0 without.
+    generated_fps: f64,
     frame_ms: f64,
     gpu_ms: f64,
     gpu_pct: u32,
@@ -541,10 +543,12 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     c.border(0, 0, BASE_W, BASE_H, BORDER);
 
     // 1. Large coloured FPS header.
-    let fps_str = format!("{:.0} FPS", s.fps.round());
-    c.text(14, 12, 4, fps_color(s.fps), &fps_str);
+    // (With generated frames: all shown, and the title's own in the badge.)
+    let shown = s.fps + s.generated_fps;
+    let fps_str = format!("{:.0} FPS", shown.round());
+    c.text(14, 12, 4, fps_color(shown), &fps_str);
     // Subtle FPS decimal & ms badge on the right of the header.
-    let badge = format!("{:.1} FPS", s.fps);
+    let badge = if s.generated_fps > 0.0 { format!("REAL {:.1}", s.fps) } else { format!("{:.1} FPS", s.fps) };
     c.text(BASE_W - 14 - badge.len() as u32 * 12, 24, 2, MUTED, &badge);
 
     // 2. Resolution | draws | GPU ms.
@@ -724,6 +728,8 @@ pub(super) struct Panel {
     /// What this took since the last text.
     cost: Duration,
     before: Counters,
+    /// [`crate::framegen::SHOWN`] at the last text.
+    generated: u64,
     history: VecDeque<f32>,
     cpu: CpuMeter,
     last_size: (u32, u32),
@@ -743,6 +749,7 @@ impl Panel {
             worst: 0.0,
             cost: Duration::ZERO,
             before: Counters::default(),
+            generated: 0,
             history: VecDeque::with_capacity(HISTORY),
             cpu: CpuMeter::default(),
             last_size: (0, 0),
@@ -791,6 +798,8 @@ impl Panel {
 
         let ms = elapsed.as_secs_f64() * 1e3 / frames;
         let fps = 1e3 / ms.max(0.001);
+        let generated = crate::framegen::SHOWN.load(std::sync::atomic::Ordering::Relaxed);
+        let generated_fps = generated.saturating_sub(std::mem::replace(&mut self.generated, generated)) as f64 / elapsed.as_secs_f64().max(1e-3);
         let idle = (c[1] / 1e3).min(ms);
         let gpu_ms = (ms - idle).max(0.0);
         let gpu_pct = ((gpu_ms / ms.max(0.001)) * 100.0).clamp(0.0, 100.0).round() as u32;
@@ -821,6 +830,7 @@ impl Panel {
 
         self.snap = Some(Snapshot {
             fps,
+            generated_fps,
             frame_ms: ms,
             gpu_ms,
             gpu_pct,

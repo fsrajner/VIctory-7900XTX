@@ -152,6 +152,14 @@ impl Pace {
             if held == 0 { 0.0 } else { ns as f64 / held as f64 / 1e6 },
             self.mean / 1e6,
         );
+        if crate::framegen::direct() {
+            use std::sync::atomic::Ordering::Relaxed;
+            tracing::info!(
+                generated = crate::framegen::GENERATED.load(Relaxed),
+                shown = crate::framegen::SHOWN.load(Relaxed),
+                "frame generation (direct): generated frames since the start"
+            );
+        }
     }
 }
 
