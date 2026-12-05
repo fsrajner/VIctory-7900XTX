@@ -3635,6 +3635,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let stamp = crate::host::rtstamps::before(&list.list);
         // SAFETY: an open list with everything set.
+        #[cfg(feature = "diagnostics")]
+        dims_note(&p.name, "direct", x, y, z);
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
         if stamp.is_some() {
@@ -5129,6 +5131,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let stamp = if kind == DISPATCH { crate::host::rtstamps::before(&list.list) } else { self.draw_stamp(list) };
         let mut calling = crate::timeline::span("indirect: the host's ExecuteIndirect");
+        #[cfg(feature = "diagnostics")]
+        if kind == DISPATCH {
+            dims_note(&p.name, "indirect max/stride", max, stride, 0);
+        }
         unsafe {
             list.list.ExecuteIndirect(
                 &signature,
@@ -5927,5 +5933,24 @@ mod in_place_run_tests {
         assert_eq!(run_most(Some("on")), Some(u32::MAX));
         assert_eq!(run_most(Some("32")), Some(32));
         assert_eq!(run_most(Some(" 2 ")), Some(2));
+    }
+}
+
+/// Diagnostics: `VICTORY_DISPATCH_DIMS=<text>`: every 32nd dispatch of a pipeline whose name holds
+/// the text, with its group counts (direct) or its record count (indirect), in the log.
+#[cfg(feature = "diagnostics")]
+fn dims_note(name: &str, what: &str, x: u32, y: u32, z: u32) {
+    use std::sync::OnceLock;
+    static WANT: OnceLock<Option<String>> = OnceLock::new();
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let Some(want) = WANT.get_or_init(|| std::env::var("VICTORY_DISPATCH_DIMS").ok()) else {
+        return;
+    };
+    if !name.contains(want.as_str()) {
+        return;
+    }
+    let n = SEEN.fetch_add(1, Ordering::Relaxed);
+    if n % 32 == 0 {
+        tracing::info!(name, what, x, y, z, n, "dispatch dims");
     }
 }
